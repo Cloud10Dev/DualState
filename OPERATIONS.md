@@ -19,7 +19,7 @@ The schema contains no service-role key or private provider secret. Supabase RLS
 
 Configure VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY in the Vercel project’s Preview and Production environments. These are build-time variables. Redeploy after changing them. Add the deployed URL to the Supabase Auth redirect allow list.
 
-The root vercel.json sets the build command, output directory, and SPA fallback.
+The root vercel.json selects Vercel’s Container runtime. Dockerfile builds the Vite app and runs Vite Preview from apps/web so static assets and client-side routes resolve correctly on the Vercel-provided PORT.
 
 ## Current service boundaries
 

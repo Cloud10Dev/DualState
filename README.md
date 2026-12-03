@@ -42,7 +42,7 @@ The publishable key is meant for browser code. Do not put a Supabase secret or s
 
 ## Deploy to Vercel
 
-Vercel uses vercel.json to install dependencies, build the Vite app, serve apps/web/dist, and route app links to the SPA entry point.
+Vercel uses the Container runtime selected in vercel.json. The root Dockerfile builds the Vite app into apps/web/dist and serves it with Vite Preview on Vercel’s PORT. Vite Preview handles client-side routes, while the production hostname is allowlisted in apps/web/vite.config.ts.
 
 Add VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY to the Vercel project’s Production and Preview environments, then redeploy. Add the deployed domain to Supabase Auth’s allowed redirect URLs.
 
