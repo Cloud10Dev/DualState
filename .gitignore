@@ -2,6 +2,10 @@ node_modules/
 dist/
 .dualstate/
 .env
+.env.local
+.env.*.local
+.vercel/
+apps/web/dist/
 test-results/
 playwright-report/
 *.tsbuildinfo

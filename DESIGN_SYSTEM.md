@@ -1,15 +1,24 @@
 # DualState design system
 
-## Identity
+## Brand
 
-Executive Monochrome Dark is the default. Executive Monochrome Light uses the same components, with contrast-adjusted borders, foregrounds, focus states, and code highlighting. Status colors are reserved for semantic feedback and paired with visible text. The application uses system interface fonts and monospace code fonts.
+The site uses the supplied DualState vector assets from the brand package:
 
-The supplied 1380 × 72 transparent PNG at `apps/web/src/assets/dualstate-wordmark.png` is the app wordmark. `Brand.tsx` uses it at its original aspect ratio in the header and startup view. The Light header renders the same wordmark in graphite for contrast. The supplied [SVG trace](design/brand/dualstate-logo-vector.svg) is available in the design archive.
+- #4BDA62 Dual Green
+- #212121 State Charcoal
+- #0A0E17 Obsidian Dark
+- #FFFFFF Pure White
 
-## Navigation and workflow
+The primary logo combines green and charcoal. The dark-mode logo uses green and white for contrast on dark surfaces. The wave symbol is used for the favicon.
 
-The primary navigation is Home, Projects, Workspace, Code Studio, Impact Analysis, Integration, Activity, and Settings. Project tools group independent states, imports, and the Alignment Room. Existing deep links retain their route names. The compact navigation opens as a dismissible menu on phones.
+## Typography
 
-The first-run Home screen explains the build, impact and review workflow and gives creation, import and invitations separate actions. The project catalog lets users search names and Git origins. Sources & Imports opens on a specific source method. Integration links carry the selected report identifier, including reports older than the recent list. Workspace puts state selection next to current impact and live collaborators. Code Studio presents local drafts, shared editing, HTML preview, and state checks as focused views. Use native dialogs for full-screen preview and important confirmations. The editor and graph load on demand.
+- Display: Outfit
+- Interface and body: Plus Jakarta Sans
+- Code and technical labels: JetBrains Mono
 
-The startup indicator tracks access and project readiness. Later operations report status in context. Support for reduced motion applies to startup and interface transitions.
+## Interface
+
+The marketing site and workspace use a charcoal palette with a restrained green accent. Green indicates primary actions, connected states, and success. Cards use fine borders rather than heavy shadows. Layouts collapse into a single column on phone widths, and reduced-motion preferences are respected.
+
+The visual direction follows the supplied references: a quiet dark landing page, soft horizon glow, compact navigation, and a dense team workspace with a readable sidebar and clear member rows.

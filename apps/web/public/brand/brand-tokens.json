@@ -1,0 +1,37 @@
+{
+  "brand": "Dualstate",
+  "version": "1.0.0",
+  "colors": {
+    "primaryGreen": {
+      "hex": "#4BDA62",
+      "rgb": "rgb(75, 218, 98)",
+      "cmyk": "66% 0% 55% 15%",
+      "pantone": "PMS 802 C / PMS 360 C"
+    },
+    "stateCharcoal": {
+      "hex": "#212121",
+      "rgb": "rgb(33, 33, 33)",
+      "cmyk": "0% 0% 0% 87%",
+      "pantone": "PMS Black 6 C"
+    },
+    "obsidianDark": {
+      "hex": "#0A0E17",
+      "rgb": "rgb(10, 14, 23)"
+    },
+    "pureWhite": {
+      "hex": "#FFFFFF",
+      "rgb": "rgb(255, 255, 255)"
+    }
+  },
+  "typography": {
+    "display": "Outfit, Plus Jakarta Sans, sans-serif",
+    "body": "Plus Jakarta Sans, sans-serif",
+    "code": "JetBrains Mono, monospace"
+  },
+  "clearSpace": "1X where X equals the height of the letter d bowl",
+  "minimumSizes": {
+    "digitalWidthPx": 80,
+    "printWidthMm": 24,
+    "symbolFaviconPx": 16
+  }
+}
