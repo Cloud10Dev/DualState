@@ -33,13 +33,32 @@ Open `http://localhost:3000`. Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISH
 
 The target project is `gziorzotbgxtkikoamfv` (`https://gziorzotbgxtkikoamfv.supabase.co`). The migration `supabase/migrations/20261203000100_profiles_teams_invites.sql` is already applied there and defines profiles, teams, memberships, and invitations with RLS.
 
-Create a GitHub OAuth App and set its callback URL to:
+The app starts GitHub OAuth with Supabase Auth using PKCE. It returns to the current app origin (`https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/` for the staging Preview, or `http://localhost:3000/` locally). Invite links preserve their code in the query string, for example `/?invite=<code>`.
+
+Create a GitHub OAuth App (for example, `DualState Staging`) with these settings:
 
 ```text
-https://gziorzotbgxtkikoamfv.supabase.co/auth/v1/callback
+Application name: DualState Staging
+Homepage URL: https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app
+Authorization callback URL: https://gziorzotbgxtkikoamfv.supabase.co/auth/v1/callback
 ```
 
-In Supabase Authentication → Sign In / Providers, enable GitHub and enter that OAuth App's client ID and client secret. Keep other providers disabled. Set the Supabase Site URL to the deployed app and add local and deployment URLs to its redirect allow list. This provider configuration still needs completion.
+In Supabase Authentication → Sign In / Providers → GitHub, enable GitHub and enter this OAuth App's client ID and client secret. The callback configured in GitHub is Supabase's callback above; Supabase then returns the browser to the app URL.
+
+In Supabase Authentication → URL Configuration, set the staging Site URL to:
+
+```text
+https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/
+```
+
+Add these Redirect URLs so local development, staging, and invitation redirects are accepted:
+
+```text
+http://localhost:3000/**
+https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/**
+```
+
+Keep Email and all other providers disabled if GitHub is the only allowed login. The frontend requests only GitHub `read:user user:email` scopes. This login does not grant repository access: private repository access and pull request publishing use a separately installed GitHub App, described below. Never put the OAuth client secret in Vercel's `VITE_` variables or in the repository.
 
 The Vite build uses these browser-safe variables:
 
@@ -84,3 +103,4 @@ npm run test:e2e
 ```
 
 See [the integration handoff](docs/INTEGRATION_HANDOFF_SHAY.md), [operations guide](OPERATIONS.md), [architecture](ARCHITECTURE.md), [security review](docs/BACKEND_SECURITY_REVIEW.md), and [design system](DESIGN_SYSTEM.md).
+
