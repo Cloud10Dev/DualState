@@ -6,5 +6,12 @@ services:
         - VITE_SUPABASE_URL
         - VITE_SUPABASE_PUBLISHABLE_KEY
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3000:3001"
+    environment:
+      DUALSTATE_DATA: /data
+    volumes:
+      - dualstate-data:/data
     restart: unless-stopped
+
+volumes:
+  dualstate-data:

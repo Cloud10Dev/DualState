@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import type { Session, User } from "@supabase/supabase-js";
 import {
-  Activity, ArrowRight, ArrowUpRight, BadgeCheck, Bell, Building2, Check, CheckCircle2,
+  Activity, ArrowRight, BadgeCheck, Bell, Building2, Check, CheckCircle2,
   ChevronDown, ChevronRight, Clock3, Copy, CreditCard, ExternalLink, FileText, FolderKanban,
-  Home, Layers3, Link2, LoaderCircle, LogOut, Mail, Menu, MoreHorizontal, Plus,
-  Search, Settings, Shield, ShieldCheck, Sparkles, Users, X, Zap
+  Home, Layers3, Link2, LoaderCircle, LogOut, Mail, Menu, Plus,
+  Search, Settings, Shield, ShieldCheck, Sparkles, Users, X
 } from "lucide-react";
-import { supabase, supabaseConfigured } from "./lib/supabase";
+import { supabase } from "./lib/supabase";
+import { CollaborationApp } from "./CollaborationApp";
 
-type Page = "home" | "teams" | "activity" | "profile" | "settings";
+type Page = "home" | "teams" | "activity" | "profile" | "settings" | "studio";
 type Profile = {
   id: string;
   username: string | null;
@@ -104,6 +105,11 @@ export default function App() {
     });
     return () => subscription.unsubscribe();
   }, []);
+
+  useEffect(() => {
+    if (session?.access_token) sessionStorage.setItem("dualstate-token", session.access_token);
+    else sessionStorage.removeItem("dualstate-token");
+  }, [session?.access_token]);
 
   const loadWorkspace = useCallback(async () => {
     const user = session?.user;
@@ -224,10 +230,10 @@ export default function App() {
 function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boolean }) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const faqs = [
-    ["What is DualState?", "A shared home for the people around your work. Create a team, fill in your profile, and keep invitations and membership clear from the start."],
-    ["How do I join a team?", "Open an invite link and sign in with GitHub. Invitations are single-use, expire after seven days, and can be tied to a specific email address."],
+    ["What is DualState?", "A shared GitHub workspace where teammates work in parallel, see live file activity, compare changes, and review a combined preview before it lands."],
+    ["How do I join a project?", "Open a project invite and sign in with GitHub. Access is scoped to the invite, and Pip helps everyone understand what changed."],
     ["Which sign-in methods are available?", "DualState is designed for GitHub sign-in. Your GitHub name and avatar help fill in your profile so you can get started quickly."],
-    ["Can I change my team later?", "Yes. Create or join more than one team and switch between them from the workspace menu. Owners can update team details and manage member roles."],
+    ["How are changes merged?", "Work happens in separate Git-backed states. DualState combines selected states into a candidate, checks for conflicts, and lets maintainers review the preview before approval."],
   ];
   return (
     <div className="site-shell" onPointerMove={(event) => {
@@ -254,14 +260,14 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
         <main id="top">
           <section className="hero">
             <div className="hero-copy">
-              <div className="eyebrow"><span className="live-dot" /> A calmer workspace for ambitious teams</div>
-              <h1>{inviteMode ? <>Your team is<br /><span className="accent">waiting for you.</span></> : <>Keep your work<br /><span className="accent">moving together.</span></>}</h1>
-              <p>{inviteMode ? "Accept your invitation with GitHub and join your team in a few seconds." : "Bring your team, profiles, and project conversations into one clear workspace. Make it easy for everyone to know who’s here and what happens next."}</p>
+              <div className="eyebrow"><span className="live-dot" /> Shared GitHub workspaces, with Pip in the room</div>
+              <h1>{inviteMode ? <>Your teammates are<br /><span className="accent">building here.</span></> : <>Ship together,<br /><span className="accent">across one repo.</span></>}</h1>
+              <p>{inviteMode ? "Accept your project invitation with GitHub and open your shared workspace." : "Bring your repository, teammates, and review flow into one live workspace. See who is changing what, compare parallel work, and review a combined preview before anything lands."}</p>
               <div className="hero-actions">
-                <button className="button primary large" onClick={onStart}>{inviteMode ? "Continue with GitHub" : "Start with GitHub"} <GithubIcon size={16} /></button>
-                <a className="button secondary large" href="#product">Explore DualState <ArrowDownIcon /></a>
+                <button className="button primary large" onClick={onStart}>{inviteMode ? "Join with GitHub" : "Connect GitHub"} <GithubIcon size={16} /></button>
+                <a className="button secondary large" href="#product">See how teams ship <ArrowDownIcon /></a>
               </div>
-              <div className="hero-note"><CheckCircle2 size={12} /> One click to sign in · No password to remember</div>
+              <div className="hero-note"><CheckCircle2 size={12} /> GitHub sign-in · Shared live drafts · Reviewable merges</div>
               <WorkspacePreview />
             </div>
             <div className="hero-arc" />
@@ -269,26 +275,26 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
 
           <section className="section" id="product">
             <div className="section-head">
-              <span className="section-kicker">Less busywork. More belonging.</span>
-              <h2>Work feels better when everyone knows where they fit.</h2>
-              <p>DualState gives a team one small, dependable home: a profile for every person, a shared place for every team, and simple ways to bring someone new in.</p>
+              <span className="section-kicker">One repo. Parallel work.</span>
+              <h2>Every teammate sees how their work fits.</h2>
+              <p>DualState gives each project shared context: live presence, isolated Git states, file-level activity, and a clear path to combine changes safely.</p>
             </div>
             <div className="pain-points">
-              <InfoCard icon={<Users size={17} />} title="People, with context" text="Find each teammate by name, role, and a profile they can keep current." />
-              <InfoCard icon={<Layers3 size={17} />} title="Teams that make sense" text="Keep each group focused, with a clear owner and the right level of access." />
-              <InfoCard icon={<Link2 size={17} />} title="Invites without friction" text="Share one secure link. Your teammate signs in with GitHub and lands in the right place." />
+              <InfoCard icon={<Users size={17} />} title="See who's in the repo" text="Live presence shows who is working, which state and file they have open, and when they were last active." />
+              <InfoCard icon={<Layers3 size={17} />} title="Work in parallel" text="Give each person or agent an independent Git-backed state while shared drafts stay in sync." />
+              <InfoCard icon={<Link2 size={17} />} title="Bring work together" text="Compare overlapping changes, inspect Pip's evidence, and review a candidate before it advances." />
             </div>
           </section>
 
           <section className="section product-showcase">
             <div className="split-copy">
-              <span className="section-kicker">Meet the workspace</span>
-              <h2>A good first day starts with a clear picture.</h2>
-              <p>Start with your profile, create a team, and invite the people who make it work. DualState keeps the essentials close and the next step obvious.</p>
+              <span className="section-kicker">Meet the shared workspace</span>
+              <h2>See the whole change, while it is still taking shape.</h2>
+              <p>Open a repository, create focused states, and keep your teammates in view. DualState ties files, activity, analysis, Pip, and integration review to real Git revisions.</p>
               <div className="check-list">
-                <span><Check size={14} /> One-click GitHub sign-in</span>
-                <span><Check size={14} /> Profiles that show who’s who</span>
-                <span><Check size={14} /> Team invites and role controls</span>
+                <span><Check size={14} /> GitHub repository import and synchronization</span>
+                <span><Check size={14} /> Shared editing with live presence</span>
+                <span><Check size={14} /> Pip findings, previews, checks, and approvals</span>
               </div>
             </div>
             <WorkspaceShowcase />
@@ -296,40 +302,40 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
 
           <section className="section" id="features">
             <div className="section-head">
-              <span className="section-kicker">Thoughtful by default</span>
-              <h2>The little things that make a team feel in sync.</h2>
-              <p>Simple controls, clear roles, and friendly prompts keep the workspace easy to understand on the first visit.</p>
+              <span className="section-kicker">Built around real repository work</span>
+              <h2>Useful signals. Safer changes. Less guesswork.</h2>
+              <p>DualState keeps the collaboration loop visible from the first edit to the final approval.</p>
             </div>
             <div className="feature-grid">
-              <FeatureCard icon={<GithubIcon size={17} />} title="GitHub sign-in" text="Use the account you already know. Your profile starts with your name and avatar." />
-              <FeatureCard icon={<BadgeCheck size={17} />} title="Real profiles" text="Add a role, short intro, and username so teammates can find the right person." />
-              <FeatureCard icon={<ShieldCheck size={17} />} title="Clear permissions" text="Owners and admins manage the team. Members get a clear view of where they belong." />
-              <FeatureCard icon={<Bell size={17} />} title="Simple invites" text="Create a link, copy it once, and revoke pending invitations whenever you need." />
+              <FeatureCard icon={<GithubIcon size={17} />} title="GitHub connected" text="Import a repository, fetch upstream changes, and publish an approved candidate as a pull request." />
+              <FeatureCard icon={<Users size={17} />} title="Live collaboration" text="Shared Yjs drafts and scoped presence keep collaborators on the same file and state." />
+              <FeatureCard icon={<ShieldCheck size={17} />} title="Review before merge" text="Inspect the combined diff and preview. Required checks and maintainer approval gate stable." />
+              <FeatureCard icon={<Sparkles size={17} />} title="Pip watches the work" text="Evidence-based findings point out overlap, conflicts, failed checks, stale candidates, and follow-up tasks." />
             </div>
           </section>
 
           <section className="section" id="how-it-works">
             <div className="section-head">
-              <span className="section-kicker">Three easy steps</span>
-              <h2>From sign-in to your first invite.</h2>
+              <span className="section-kicker">Three clear steps</span>
+              <h2>From repository to reviewed change.</h2>
             </div>
             <div className="how-grid">
-              <div className="how-card"><h3>Sign in with GitHub</h3><p>Your name and avatar are ready to use. Add the details you want your teammates to see.</p></div>
-              <div className="how-card"><h3>Create your team</h3><p>Give your team a name and a short description. You become its owner automatically.</p></div>
-              <div className="how-card"><h3>Bring people in</h3><p>Copy an invite link, choose a role, and welcome your teammates into the workspace.</p></div>
+              <div className="how-card"><h3>Connect a repository</h3><p>Sign in with GitHub, select a repository, and invite your project collaborators.</p></div>
+              <div className="how-card"><h3>Build side by side</h3><p>Work in separate states or a shared draft. Presence and activity show where everyone is focused.</p></div>
+              <div className="how-card"><h3>Review the combined work</h3><p>Use Pip, integration previews, and required checks to understand the candidate before approval.</p></div>
             </div>
           </section>
 
           <section className="section" id="pricing">
             <div className="section-head">
-              <span className="section-kicker">Plans that grow with you</span>
-              <h2>Start small. Bring your whole team when you’re ready.</h2>
-              <p>Pick the space that fits your team today. Pricing is shown for planning; checkout will be enabled when billing is connected.</p>
+              <span className="section-kicker">Plans are being prepared</span>
+              <h2>Bring your whole team when you’re ready.</h2>
+              <p>We are shaping plans around active projects, seats, and AI usage. Checkout is not enabled yet, so nothing here will charge you.</p>
             </div>
             <div className="pricing-grid">
-              <PriceCard name="Starter" price="$0" detail="For getting your team set up" points={["1 team", "Up to 5 members", "Profiles and invite links"]} onChoose={onStart} />
-              <PriceCard name="Team" price="$12" suffix="/ member / month" detail="For teams working together every day" points={["Unlimited teams", "Shared team directory", "Team admin and member roles"]} featured onChoose={onStart} />
-              <PriceCard name="Scale" price="Let’s talk" detail="For larger organizations" points={["Flexible member limits", "Centralized team setup", "Priority onboarding"]} onChoose={onStart} />
+              <PriceCard name="Solo" price="Preview" detail="Explore a repository workflow" points={["GitHub sign-in", "Project workspace", "Pip and revision history"]} onChoose={onStart} />
+              <PriceCard name="Team" price="Coming soon" detail="For people building together" points={["Shared drafts and presence", "Project members and invites", "Integration review and checks"]} featured onChoose={onStart} />
+              <PriceCard name="Organization" price="Coming soon" detail="For teams with many projects" points={["Organization workspaces", "Centralized access", "Usage and billing controls"]} onChoose={onStart} />
             </div>
             <p className="price-footnote"><Shield size={12} /> No card is charged in this preview. Team plans are not connected to checkout yet.</p>
           </section>
@@ -378,15 +384,15 @@ function ArrowDownIcon() {
 function WorkspacePreview() {
   return (
     <div className="hero-preview" aria-hidden="true">
-      <div className="preview-top"><div className="preview-dots"><i /><i /><i /></div><span>dualstate.app / workspace</span><span>⌘ K</span></div>
+      <div className="preview-top"><div className="preview-dots"><i /><i /><i /></div><span>Cloud10Dev / DualState</span><span className="preview-online">● 3 online</span></div>
       <div className="preview-workspace">
-        <div className="preview-sidebar"><span className="selected">Overview</span><span>Teams</span><span>People</span><span>Profile</span></div>
+        <div className="preview-sidebar"><span className="selected">Project overview</span><span>Live workspace</span><span>Code studio</span><span>Integration review</span></div>
         <div className="preview-main">
-          <div className="preview-heading"><div><strong>Good morning, Alex</strong><br /><small>Your people and projects, in one place.</small></div><small>Today, 9:41 AM</small></div>
+          <div className="preview-heading"><div><strong>One repo. Three people.</strong><br /><small>Two states are ready to combine.</small></div><small>LIVE · 09:41</small></div>
           <div className="preview-cards">
-            <div className="preview-card"><b>My teams</b><small>2 teams • 8 people</small><div className="avatar-stack"><i>AL</i><i>JM</i><i>SK</i><i>+5</i></div></div>
-            <div className="preview-card"><b>Open invitations</b><small>3 links ready to share</small><div className="preview-state" /></div>
-            <div className="preview-card"><b>Profile strength</b><small>Everything looks good</small><div className="preview-state" style={{ background: "linear-gradient(90deg, #4bda62 0%, #4bda62 83%, #303a39 83%)" }} /></div>
+            <div className="preview-card"><b>src/App.tsx</b><small>Maya is editing · 2 min</small><div className="preview-state" /></div>
+            <div className="preview-card"><b>Pip found overlap</b><small>Two states touch 1 file</small><div className="preview-state" style={{ background: "linear-gradient(90deg, #e7bc74 0%, #e7bc74 34%, #303a39 34%)" }} /></div>
+            <div className="preview-card"><b>Integration preview</b><small>Checks ready to review</small><div className="preview-state" style={{ background: "linear-gradient(90deg, #4bda62 0%, #4bda62 83%, #303a39 83%)" }} /></div>
           </div>
         </div>
       </div>
@@ -396,12 +402,13 @@ function WorkspacePreview() {
 function WorkspaceShowcase() {
   return (
     <div className="showcase-board" aria-hidden="true">
-      <div className="board-head"><div><b>Team directory</b><br /><small>Product team · 8 members</small></div><span className="state-tag">All good</span></div>
+      <div className="board-head"><div><b>dualstate / web</b><br /><small>Repository activity · just now</small></div><span className="state-tag">3 collaborators live</span></div>
       <div className="state-list">
-        <div className="state-row"><span className="state-icon"><Building2 size={13} /></span><span className="state-copy"><b>Product team</b><small>8 people · 3 admins</small></span><ChevronRight size={14} color="#738079" /></div>
-        <div className="state-row"><span className="state-icon"><Users size={13} /></span><span className="state-copy"><b>Research group</b><small>4 people · 1 admin</small></span><ChevronRight size={14} color="#738079" /></div>
+        <div className="state-row"><span className="state-icon"><FileText size={13} /></span><span className="state-copy"><b>src/components/Editor.tsx</b><small>Alex · Shared draft · typing now</small></span><span className="state-tag">editing</span></div>
+        <div className="state-row"><span className="state-icon"><GithubIcon size={13} /></span><span className="state-copy"><b>feature/pip-notices</b><small>Sam · 4 files changed · 6 min ago</small></span><span className="state-tag">ready</span></div>
+        <div className="state-row"><span className="state-icon"><Sparkles size={13} /></span><span className="state-copy"><b>Pip: shared export changed</b><small>Review the combined candidate before approval</small></span><span className="state-tag">review</span></div>
       </div>
-      <div className="team-strip"><b>People you work with</b><div className="avatar-stack"><i>AL</i><i>JM</i><i>SK</i><i>+6</i></div></div>
+      <div className="team-strip"><b>Parallel work, one clear review</b><div className="avatar-stack"><i>AL</i><i>JM</i><i>SK</i></div></div>
     </div>
   );
 }
@@ -453,9 +460,12 @@ function Workspace(props: {
   const currentRole = selectedTeam?.role ?? null;
   const navigation: { id: Page; label: string; icon: ReactNode }[] = [
     { id: "home", label: "Home", icon: <Home size={15} /> },
+    { id: "studio", label: "Repository workspace", icon: <FolderKanban size={15} /> },
     { id: "teams", label: "Teams & people", icon: <Users size={15} /> },
     { id: "activity", label: "Activity", icon: <Activity size={15} /> },
   ];
+
+  if (page === "studio") return <CollaborationApp onExit={() => setPage("home")} />;
 
   return (
     <div className="workspace-shell">
@@ -531,7 +541,7 @@ function Workspace(props: {
 
       {createOpen && <CreateTeamModal user={user} onClose={() => setCreateOpen(false)} onCreated={async (id) => {
         await refresh(); setSelectedTeamId(id); setPage("teams"); setCreateOpen(false); notify("Your team is ready. Invite your people when you’re ready.");
-      }} notify={notify} />}
+      }} />}
       {toast && <Toast toast={toast} />}
     </div>
   );
@@ -550,6 +560,7 @@ function pageLabel(page: Page) {
     activity: "Activity",
     profile: "My profile",
     settings: "Settings",
+    studio: "Repository workspace",
   } satisfies Record<Page, string>)[page];
 }
 
@@ -564,6 +575,7 @@ function HomePage({ user, profile, teams, onPage, onCreate }: {
         <div><h1>Good to see you, {nameFor(user, profile).split(" ")[0]}.</h1><p>Your people, teams, and next steps are all in one place.</p></div>
         <div className="welcome-actions">
           <button className="button secondary small" onClick={() => onPage("profile")}>Update profile</button>
+          <button className="button secondary small" onClick={() => onPage("studio")}>Open project workspace <ArrowRight size={13} /></button>
           <button className="button primary small" onClick={onCreate}><Plus size={14} /> New team</button>
         </div>
       </div>
@@ -743,9 +755,8 @@ function PageTitle({ title, text, action }: { title: string; text: string; actio
   return <div className="welcome-row page-title"><div><h1>{title}</h1><p>{text}</p></div>{action}</div>;
 }
 
-function CreateTeamModal({ user, onClose, onCreated, notify }: {
+function CreateTeamModal({ user, onClose, onCreated }: {
   user: User; onClose: () => void; onCreated: (id: string) => Promise<void>;
-  notify: (text: string, tone?: "success" | "warning") => void;
 }) {
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");

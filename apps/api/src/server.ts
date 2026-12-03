@@ -1,0 +1,836 @@
+import Fastify from 'fastify';
+import type { FastifyRequest } from 'fastify';
+import rateLimit from '@fastify/rate-limit';
+import serveStatic from '@fastify/static';
+import { createHash } from 'node:crypto';
+import { mkdir, statfs } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { z } from 'zod';
+import type { ActivityAction, ImpactNotice, OperationsStatus, StateComparison, WorkspaceAccess } from '../../../packages/shared/src/index.ts';
+import { Workspace } from './workspace.ts';
+import { configuredGitHub, type GitHubApp } from './github.ts';
+import { githubWebhookRoute, registerGitHubWebhooks } from './github-webhooks.ts';
+import { adminActor, rolePower, WorkspaceMembers } from './access.ts';
+import { matchesCredential, workspaceAuthentication, type Principal } from './authentication.ts';
+import { readSupabaseConfig, SupabaseAuth } from './supabase-auth.ts';
+import { CandidateChecks, checkTarget, stateCheckTarget } from './checks.ts';
+import { AnalysisQueue } from './jobs.ts';
+import { lockWorkspace } from './maintenance.ts';
+import { WorkspaceEvents } from './events.ts';
+import { InputError, sourcePath } from './git.ts';
+import { Collaboration } from './collaboration.ts';
+import type { PipSnapshot } from '../../../packages/shared/src/pip.ts';
+import { evaluatePip } from './pip-rules.ts';
+import { PipStore } from './pip-store.ts';
+import { ProjectTimeline } from './project-activity.ts';
+import { MAX_ARCHIVE, readZip } from './archive.ts';
+
+const id = z.uuid();
+const name = z.string().trim().min(1).max(80);
+const revision = z.string().regex(/^[0-9a-f]{40}$/);
+const path = z.string().min(1).max(240);
+const content = z.string().max(256 * 1024);
+const draft = z.object({ path, content, revision });
+const projectParams = z.object({ project: id });
+const stateParams = projectParams.extend({ state: id });
+const fileParams = projectParams.extend({ state: z.union([id, z.literal('stable')]) });
+const sharedRoute = '/api/projects/:project/states/:state/collaboration/document';
+const acceptInvitationRoute = '/api/access/invitations/accept';
+const invitationRoute = '/api/projects/:project/invitations';
+const presenceRoute = '/api/projects/:project/collaboration/presence';
+const base64 = /^[A-Za-z0-9+/]+={0,2}$/;
+const cursor = z.object({ anchor: z.string().max(128).regex(base64), head: z.string().max(128).regex(base64) });
+const pipRoute = '/api/projects/:project/pip';
+const pipResponseRoute = pipRoute + '/findings/:finding';
+const stateRoute = '/api/projects/:project/states/:state';
+const integrationsRoute = '/api/projects/:project/integrations';
+const activityRoutes = new Map<string, ActivityAction>([
+  ['POST /api/projects/:project/states', 'state_created'],
+  ['PUT ' + stateRoute + '/file', 'file_saved'],
+  ['POST ' + stateRoute + '/file-operation', 'file_changed'],
+  ['POST ' + sharedRoute + '/publish', 'file_saved'],
+  ['POST ' + stateRoute + '/analysis-jobs', 'analysis_queued'],
+  ['POST ' + stateRoute + '/checks', 'checks_queued'],
+  ['POST ' + integrationsRoute, 'candidate_built'],
+  ['POST ' + integrationsRoute + '/:report/resolve', 'candidate_built'],
+  ['POST ' + integrationsRoute + '/:report/checks', 'checks_queued'],
+  ['POST ' + integrationsRoute + '/:report/approve', 'candidate_approved'],
+  ['POST ' + integrationsRoute + '/:report/notes', 'resolution_discussed'],
+]);
+const stateVector = z.string().max(4096).regex(base64).optional();
+const documentVersion = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
+const reportParams = projectParams.extend({ report: id });
+const fileOperation = z.discriminatedUnion('operation', [
+  z.object({ operation: z.literal('delete'), path, revision, preview: z.boolean() }),
+  z.object({ operation: z.literal('rename'), path, to: path, revision, preview: z.boolean() }),
+]);
+const conflictEdits = z.array(z.union([
+  z.object({ path, content }).strict(),
+  z.object({ path, use: z.enum(['candidate', 'incoming', 'delete']) }).strict(),
+])).min(1).max(12);
+const checkProfile = z.string().regex(/^(?:[a-z0-9][a-z0-9._:/-]*@)?sha256:[0-9a-f]{64}$/).max(255);
+const checkOutcome = z.enum(['passed', 'dependency_install', 'typecheck', 'build', 'test', 'unsupported_source', 'timeout', 'runner_error']);
+const runnerRoute = { config: { runner: true } };
+const projectRole = z.enum(['reader', 'contributor', 'maintainer']);
+const stateDetails = z.object({ name, owner: name });
+const loopbackHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const productionCsp = [
+  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
+  "worker-src 'self' blob:", "img-src 'self' data:", "font-src 'self' data:",
+  "connect-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+].join('; ');
+
+declare module 'fastify' {
+  interface FastifyRequest { access: WorkspaceAccess | null; principal: Principal | null }
+}
+
+function requireAdmin(access: WorkspaceAccess | null, configured: boolean) {
+  if (!access?.admin) throw new InputError('Workspace administrator access required', 403);
+  if (!configured) throw new InputError('Configure workspace authentication before adding members', 409);
+}
+
+export async function createApi(options: { root: string; token?: string; webRoot?: string; requestsPerMinute?: number;
+  supabase?: SupabaseAuth;
+  github?: GitHubApp;
+  fetchSource?: ConstructorParameters<typeof Workspace>[2];
+  githubPublish?: boolean;
+  githubWebhookSecret?: string;
+  runner?: { token: string; profile: string; required?: boolean };
+}) {
+  if (options.runner && (options.runner.token.length < 24 || options.runner.token === options.token)) {
+    throw new Error('Use a distinct candidate runner token of at least 24 characters');
+  }
+  if (options.supabase && options.token !== undefined) throw new Error('Local administrator tokens cannot be used with Supabase authentication');
+  const membershipEnabled = Boolean(options.token || options.supabase);
+  if (options.github && !membershipEnabled) throw new Error('GitHub integration requires workspace authentication');
+  if (options.githubWebhookSecret && (!options.github || options.githubWebhookSecret.length < 24 ||
+      options.githubWebhookSecret === options.token || options.githubWebhookSecret === options.runner?.token)) {
+    throw new Error('GitHub webhooks require the configured App and a distinct webhook secret of at least 24 characters');
+  }
+  const requestBudget = z.number().int().min(1).max(10_000).parse(options.requestsPerMinute ?? 600);
+  const profile = options.runner && checkProfile.parse(options.runner.profile);
+  await mkdir(options.root, { recursive: true, mode: 0o700 });
+  const unlock = lockWorkspace(options.root);
+  const members = new WorkspaceMembers(join(options.root, 'access.sqlite'));
+  if (!membershipEnabled && members.hasMembers()) {
+    members.close(); unlock();
+    throw new Error('This workspace has named members. Set DUALSTATE_TOKEN to protect access.');
+  }
+  const auth = workspaceAuthentication(members, options.token, options.supabase);
+  const workspace = new Workspace(options.root, undefined, options.fetchSource);
+  const jobs = new AnalysisQueue(join(options.root, 'analysis.sqlite'), (job, signal) =>
+    workspace.runAnalysis(job.project, job.base, job.revision, signal));
+  const checks = new CandidateChecks(join(options.root, 'checks.sqlite'), { profile, required: options.runner?.required });
+  const collaboration = new Collaboration(join(options.root, 'collaboration.sqlite'));
+  const pip = new PipStore(join(options.root, 'pip.sqlite'));
+  const timeline = new ProjectTimeline(join(options.root, 'timeline.sqlite'));
+  const pendingAnalysis = new Map<string, ReturnType<typeof setTimeout>>();
+  const archiveResponses = new Set<string>();
+  const events = new WorkspaceEvents();
+  const api = Fastify({ logger: false, bodyLimit: 2 * 1024 * 1024, requestTimeout: 30_000 });
+  await api.register(rateLimit, { max: requestBudget, timeWindow: '1 minute', cache: 10_000,
+    errorResponseBuilder: () => new InputError('Request limit reached. Try again shortly.', 429),
+  });
+  const since = new Date().toISOString();
+  const responses = { success: 0, clientError: 0, serverError: 0 };
+  api.decorateRequest('access', null);
+  api.decorateRequest('principal', null);
+  api.addContentTypeParser('application/zip', { parseAs: 'buffer', bodyLimit: MAX_ARCHIVE }, (_request, body, done) => done(null, body));
+  api.addHook('preClose', async () => {
+    events.close();
+    for (const timer of pendingAnalysis.values()) clearTimeout(timer);
+    pendingAnalysis.clear();
+  });
+  api.addHook('onClose', async () => { try { await jobs.close(); checks.close(); collaboration.close(); timeline.close(); pip.close(); workspace.close(); members.close(); } finally { unlock(); } });
+  api.addHook('onRequest', async (request, reply) => {
+    reply.header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer')
+      .header('X-Frame-Options', 'DENY');
+    if (options.webRoot) reply.header('Content-Security-Policy', productionCsp);
+    if (!request.routeOptions.url?.startsWith('/api/') && !request.url.startsWith('/api/')) return;
+    reply.header('Cache-Control', 'no-store');
+    if (request.routeOptions.url === '/api/health') return;
+    if (!membershipEnabled && !loopbackHosts.has(request.hostname)) {
+      throw new InputError('Unauthenticated workspace access is restricted to loopback hostnames', 403);
+    }
+    if (request.headers['sec-fetch-site'] === 'cross-site') throw new InputError('Cross-site API requests are disabled', 403);
+    if (request.routeOptions.url === githubWebhookRoute && options.githubWebhookSecret) return;
+    if ((request.routeOptions.config as { runner?: boolean }).runner) {
+      const expected = options.runner?.token;
+      if (!expected || !matchesCredential(request.headers.authorization, expected)) {
+        throw new InputError('Candidate runner authentication required', 401);
+      }
+      return;
+    }
+    if (options.runner && matchesCredential(request.headers.authorization, options.runner.token)) {
+      throw new InputError('Runner credentials are restricted to check routes', 403);
+    }
+    const route = request.routeOptions.url;
+    const acceptingInvite = request.method === 'POST' && route === acceptInvitationRoute;
+    if (acceptingInvite && !membershipEnabled) throw new InputError('Workspace membership requires configured authentication', 409);
+    if (acceptingInvite && !options.supabase && !request.headers.authorization) return;
+    request.principal = await auth.authenticate(request.headers.authorization);
+    const access = auth.access(request.principal);
+    if (!access) throw new InputError('Workspace session expired', 401);
+    request.access = access;
+    if (acceptingInvite || access.admin) return;
+    if (request.method === 'GET' && (route === '/api/access/session' || route === '/api/projects' || route === '/api/events')) return;
+    const project = (request.params as { project?: string } | undefined)?.project;
+    const role = project && Object.hasOwn(access.roles, project) ? access.roles[project] : undefined;
+    if (!role) throw new InputError(project ? 'Project not found' : 'Workspace administrator access required', project ? 404 : 403);
+    const minimum = request.method === 'GET' || request.method === 'HEAD' || route === presenceRoute || route === pipResponseRoute ? 'reader'
+      : (route === integrationsRoute + '/:report/approve' || route === integrationsRoute + '/:report/review') ? 'maintainer' : 'contributor';
+    if (rolePower[role] < rolePower[minimum]) throw new InputError('Your project role cannot perform this action', 403);
+  });
+  function scheduleAnalysis(project: string, state: string) {
+    const key = project + ':' + state;
+    const queued = pendingAnalysis.get(key);
+    if (!queued && pendingAnalysis.size >= 64) return;
+    clearTimeout(queued);
+    pendingAnalysis.set(key, setTimeout(() => {
+      pendingAnalysis.delete(key);
+      void workspace.analysisTarget(project, state).then(target =>
+        jobs.enqueue(project, state, target.base, target.revision)).catch(() => undefined);
+    }, 750));
+  }
+  api.addHook('preSerialization', async (request, reply, payload: unknown) => {
+    const action = activityRoutes.get(request.method + ' ' + request.routeOptions.url);
+    const params = request.params as { project?: string; state?: string; report?: string } | undefined;
+    if (!action || !params?.project || !request.access || reply.statusCode >= 300 || !payload || typeof payload !== 'object') return payload;
+    const result = payload as { id?: string; revision?: string; head?: string; candidate?: string; status?: string };
+    const input = request.body as { path?: string; preview?: boolean; revision?: string } | undefined;
+    if (input?.preview || (action === 'file_saved' && input?.revision === result.revision) ||
+        (action === 'analysis_queued' && result.status !== 'queued')) return payload;
+    const state = params.state ?? (action === 'state_created' ? result.id : undefined);
+    const report = params.report ?? (action === 'candidate_built' ? result.id : undefined);
+    const revision = result.revision ?? result.head ?? result.candidate;
+    if (state && (action === 'file_saved' || action === 'file_changed')) scheduleAnalysis(params.project, state);
+    try {
+      timeline.add({ project: params.project, actor: request.access.actor.name, action, state, report,
+        path: input?.path, revision: revision ?? undefined });
+    } catch (issue) { console.error('DualState activity record failed', issue instanceof Error ? issue.name : 'UnknownError'); }
+    return payload;
+  });
+  api.addHook('onResponse', async (request, reply) => {
+    if (reply.statusCode >= 500) responses.serverError++;
+    else if (reply.statusCode >= 400) responses.clientError++;
+    else responses.success++;
+    if (!['GET', 'HEAD'].includes(request.method) && request.url.startsWith('/api/') && reply.statusCode < 300 &&
+        request.routeOptions.url !== githubWebhookRoute && request.routeOptions.url !== pipResponseRoute && !request.url.endsWith('/impact') && !request.url.includes('/analysis-jobs') &&
+        (!request.url.includes('/collaboration/') || request.routeOptions.url === sharedRoute + '/publish')) {
+      const params = request.params as { project?: string; member?: string } | undefined;
+      events.publish({ project: params?.project, membership: params?.member });
+    }
+  });
+  api.setErrorHandler((error: unknown, _request, reply) => {
+    if (error instanceof z.ZodError) return reply.code(400).send({ message: 'Invalid input', issues: error.issues });
+    if (error instanceof InputError) return reply.code(error.statusCode).send({ message: error.message });
+    const status = (error as { statusCode?: number }).statusCode;
+    if (status && status >= 400 && status < 500) return reply.code(status).send({ message: 'Request could not be processed' });
+    console.error('DualState request failed', error instanceof Error ? error.name : 'UnknownError');
+    return reply.code(500).send({ message: 'Workspace operation failed' });
+  });
+  api.get('/api/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }));
+  api.get('/api/events', (request, reply) => {
+    const principal = request.principal!;
+    function canSubscribe(current: WorkspaceAccess | undefined) {
+      return Boolean(current && (current.admin || Object.keys(current.roles).length));
+    }
+    if (!canSubscribe(request.access ?? undefined)) throw new InputError('Project membership is required for live updates', 403);
+    const stream = events.connect(change => {
+      const current = auth.access(principal);
+      if (!current) return false;
+      if (current.admin) return true;
+      return Boolean(change.membership === current.actor.id ||
+        (change.project && Object.hasOwn(current.roles, change.project)));
+    }, () => canSubscribe(auth.access(principal)));
+    let expiration: ReturnType<typeof setTimeout> | undefined;
+    if (principal.kind === 'supabase') {
+      expiration = setTimeout(() => stream.end(), Math.min(2_147_483_647, principal.identity.expiresAt - Date.now())).unref();
+    }
+    stream.once('close', () => clearTimeout(expiration));
+    reply.raw.once('close', () => stream.destroy());
+    return reply.type('text/event-stream; charset=utf-8').header('X-Accel-Buffering', 'no').send(stream);
+  });
+  api.get('/api/operations', async (request): Promise<OperationsStatus> => {
+    if (!request.access?.admin) throw new InputError('Workspace administrator access required', 403);
+    const disk = await statfs(options.root);
+    return { since, responses: { ...responses }, ...workspace.counts(),
+      freeBytes: disk.bavail * disk.bsize, analysisJobs: jobs.counts(), candidateChecks: checks.counts(),
+      checkProfileConfigured: Boolean(profile), runnerLastSeen: checks.lastSeen() };
+  });
+  api.get('/api/access/session', request => request.access);
+  api.get('/api/projects', request => workspace.list(request.access?.admin ? undefined : new Set(Object.keys(request.access?.roles ?? {}))));
+  api.get('/api/projects/:project/members', request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    return members.list(project);
+  });
+  api.post('/api/projects/:project/members', request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    const { name: label, role, subject } = z.object({ name, role: projectRole, subject: id.optional() }).parse(request.body);
+    if (options.supabase && !subject) throw new InputError('A Supabase user UUID is required', 400);
+    if (subject && !options.supabase) throw new InputError('Supabase authentication is not configured', 409);
+    return members.create(project, label, role, subject && options.supabase
+      ? { issuer: options.supabase.issuer, subject: subject.toLowerCase() } : undefined);
+  });
+  api.patch('/api/projects/:project/members/:member', request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project, member } = projectParams.extend({ member: id }).parse(request.params);
+    workspace.requireProjectAccess(project);
+    const role = z.object({ role: projectRole.nullable() }).parse(request.body).role;
+    const updated = members.setRole(project, member, role);
+    if (!role) collaboration.removePresence(member, project);
+    return updated;
+  });
+  api.get(invitationRoute, request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    return members.invites(project);
+  });
+  api.post(invitationRoute, request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    const input = z.object({ name, role: projectRole }).parse(request.body);
+    return members.invite(project, input.name, input.role);
+  });
+  api.delete(invitationRoute + '/:invite', request => {
+    requireAdmin(request.access, membershipEnabled);
+    const { project, invite } = projectParams.extend({ invite: id }).parse(request.params);
+    workspace.requireProjectAccess(project);
+    return members.revokeInvite(project, invite);
+  });
+  api.post(acceptInvitationRoute, { config: { rateLimit: { max: 12, timeWindow: '1 minute' } } }, request => {
+    const { code } = z.object({ code: z.string().regex(/^dsi_[A-Za-z0-9_-]{43}$/) }).parse(request.body);
+    const principal = request.principal;
+    const result = members.acceptInvite(code, principal?.kind === 'supabase' ? { external: principal.identity } :
+      { existing: members.authenticate(request.headers.authorization) });
+    events.publish({ project: result.project });
+    return result;
+  });
+  const identityRoute = '/api/access/members/:member/identity';
+  api.put(identityRoute, request => {
+    requireAdmin(request.access, membershipEnabled);
+    if (!options.supabase) throw new InputError('Supabase authentication is not configured', 409);
+    const { member } = z.object({ member: id }).parse(request.params);
+    const { subject } = z.object({ subject: id }).parse(request.body);
+    return members.linkExternal(member, { issuer: options.supabase.issuer, subject: subject.toLowerCase() });
+  });
+  api.delete(identityRoute, request => {
+    requireAdmin(request.access, membershipEnabled);
+    if (!options.supabase) throw new InputError('Supabase authentication is not configured', 409);
+    const { member } = z.object({ member: id }).parse(request.params);
+    const result = members.unlinkExternal(member, options.supabase.issuer);
+    collaboration.removePresence(member);
+    return result;
+  });
+  api.post('/api/access/members/:member/rotate', request => {
+    requireAdmin(request.access, membershipEnabled);
+    if (options.supabase) throw new InputError('Supabase manages session credentials', 409);
+    return members.rotate(z.object({ member: id }).parse(request.params).member);
+  });
+  api.post('/api/projects', request => {
+    const body = z.object({ name, files: z.array(z.object({ path, content })).max(2_000).default([]) }).parse(request.body);
+    return workspace.create(body.name, body.files);
+  });
+  function github(access: WorkspaceAccess | null) {
+    requireAdmin(access, membershipEnabled);
+    if (!options.github) throw new InputError('The workspace operator has not configured a GitHub App installation', 503);
+    return options.github;
+  }
+  const pages = z.object({ page: z.coerce.number().int().min(1).max(100).default(1) });
+  const repository = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
+  const githubRoute = '/api/projects/:project/github';
+  api.get('/api/github/status', request => {
+    if (!request.access?.admin) throw new InputError('Workspace administrator access required', 403);
+    return { configured: Boolean(options.github), publish: Boolean(options.github && options.githubPublish) };
+  });
+  api.get('/api/github/repositories', request =>
+    github(request.access).repositories(pages.parse(request.query).page));
+  api.get('/api/github/repositories/:repository/branches', request => {
+    const { repository: repo } = z.object({ repository: z.coerce.number().pipe(repository) }).parse(request.params);
+    return github(request.access).branches(repo, pages.parse(request.query).page);
+  });
+  api.post('/api/import/github', async request => {
+    const app = github(request.access);
+    const body = z.object({ name, repository, branch: z.string().max(120) }).parse(request.body);
+    const source = await app.source(body.repository);
+    return workspace.importGit(body.name, source.url, body.branch,
+      { installation: app.installationId, repository: source.id, credential: source.credential });
+  });
+  function githubProject(request: FastifyRequest) {
+    const app = github(request.access);
+    const { project } = projectParams.parse(request.params);
+    const link = workspace.githubLink(project);
+    if (!link || link.installation !== app.installationId) throw new InputError('This project has no active GitHub connection for this installation', 409);
+    return { app, project, link };
+  }
+  api.post(githubRoute + '/fetch', async request => {
+    const { app, project, link } = githubProject(request);
+    const source = await app.source(link.repository);
+    return workspace.fetchGitHub(project, source.url, { ...link, credential: source.credential });
+  });
+  api.get(githubRoute + '/file', request => {
+    const { project, link } = githubProject(request);
+    const query = z.object({ stable: revision, fetched: revision, path }).parse(request.query);
+    return workspace.compareGitHubFile(project, link, query.stable, query.fetched, query.path);
+  });
+  api.post(githubRoute + '/state', async request => {
+    const { app, project, link } = githubProject(request);
+    const body = stateDetails.extend({ revision }).parse(request.body);
+    await app.source(link.repository);
+    return workspace.branchGitHub(project, link, body.revision, body.name, body.owner);
+  });
+  api.post(githubRoute + '/integrations/:report/publish', async request => {
+    const { app, project } = githubProject(request);
+    if (!options.githubPublish) throw new InputError('This workspace has GitHub publishing disabled', 403);
+    const { report } = reportParams.parse(request.params);
+    const { candidate } = z.object({ candidate: revision }).parse(request.body);
+    return workspace.publishGitHub(project, report, candidate, app);
+  });
+  api.delete(githubRoute, request => {
+    requireAdmin(request.access, membershipEnabled);
+    return workspace.disconnectGitHub(projectParams.parse(request.params).project);
+  });
+  api.post('/api/import/git', request => {
+    const body = z.object({ name, url: z.string().max(250), branch: z.string().max(120) }).parse(request.body);
+    return workspace.importGit(body.name, body.url, body.branch);
+  });
+  api.post('/api/import/zip', { bodyLimit: MAX_ARCHIVE }, async request => {
+    const query = z.object({ name }).parse(request.query);
+    if (!Buffer.isBuffer(request.body)) throw new InputError('Send a ZIP archive', 415);
+    return workspace.create(query.name, await readZip(request.body));
+  });
+  api.get('/api/projects/:project', request => workspace.project(projectParams.parse(request.params).project));
+  api.post('/api/projects/:project/states', request => {
+    const { project } = projectParams.parse(request.params);
+    const { name, owner } = stateDetails.parse(request.body);
+    return workspace.createState(project, name, owner);
+  });
+  api.patch('/api/projects/:project/states/:state', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { name, owner } = stateDetails.parse(request.body);
+    return workspace.rename(project, state, name, owner);
+  });
+  api.patch('/api/projects/:project/states/:state/archive', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const body = z.object({ archived: z.boolean(), revision }).parse(request.body);
+    return workspace.archive(project, state, body.archived, body.revision);
+  });
+  api.post('/api/projects/:project/states/:state/rebase', request => {
+    const { project, state } = stateParams.parse(request.params);
+    return workspace.previewRebase(project, state);
+  });
+  api.post('/api/projects/:project/states/:state/rebase/resolve', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { preview, edits } = z.object({ preview: id, edits: conflictEdits }).parse(request.body);
+    return workspace.resolveRebase(project, state, preview, edits);
+  });
+  api.post('/api/projects/:project/states/:state/rebase/copy', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { preview, name, owner } = stateDetails.extend({ preview: id }).parse(request.body);
+    return workspace.copyRebase(project, state, preview, name, owner);
+  });
+  api.get('/api/projects/:project/states/:state/history', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { offset, limit, path: file } = z.object({
+      offset: z.coerce.number().int().min(0).max(10_000).default(0),
+      limit: z.coerce.number().int().min(1).max(50).default(15),
+      path: path.optional(),
+    }).parse(request.query);
+    return workspace.history(project, state, offset, limit, file);
+  });
+  api.get(stateRoute + '/file-version', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const query = z.object({ path, revision }).parse(request.query);
+    return workspace.historicalFile(project, state, query.path, query.revision);
+  });
+  api.get('/api/projects/:project/compare', async (request): Promise<StateComparison> => {
+    const { project } = projectParams.parse(request.params);
+    const { left, right, path: entry } = z.object({ left: id, right: id, path: path.optional() }).parse(request.query);
+    const report = await workspace.compare(project, left, right, entry);
+    function summary(state: string, side: typeof report.left) {
+      const latest = jobs.latest(project, state, side.head)?.report;
+      const check = checks.status(project, stateCheckTarget(state, side.head), true).check;
+      return { ...side, symbols: latest?.symbols.length ?? null, diagnostics: latest?.diagnostics.length ?? null, check: check?.status ?? null };
+    }
+    return { ...report, left: summary(left, report.left), right: summary(right, report.right) };
+  });
+  api.get('/api/projects/:project/activity', request => {
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    const { before } = z.object({ before: z.coerce.number().int().min(1).optional() }).parse(request.query);
+    return timeline.list(project, before);
+  });
+  api.get(stateRoute + '/impact-notices', async (request): Promise<ImpactNotice[]> => {
+    const { project, state } = stateParams.parse(request.params);
+    const { path: focus } = z.object({ path: path.optional() }).parse(request.query);
+    if (focus) sourcePath(focus);
+    const catalog = await workspace.project(project);
+    const selected = catalog.states.find(row => row.id === state);
+    if (!selected) throw new InputError('State not found', 404);
+    const relevant = new Set(selected.changes.map(change => change.path));
+    if (focus) relevant.add(focus);
+    if (!relevant.size || selected.archived) return [];
+    return catalog.states.filter(row => row.id !== state && !row.archived && row.changes.length).slice(0, 24).flatMap(row => {
+      const report = jobs.latest(project, row.id, row.head)?.report;
+      const files = report?.affected.map(item => item.path).filter(path => relevant.has(path)).slice(0, 20) ?? [];
+      return files.length ? [{ state: row.id, stateName: row.name, revision: row.head, files }] : [];
+    });
+  });
+  api.get('/api/projects/:project/collaboration/people', request => {
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    return collaboration.people(project).map(({ client, actor, state, path }) => ({ client, actor, state, path }));
+  });
+  api.put(presenceRoute, (request, reply) => {
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    const presence = z.object({ client: id, state: id.optional(), path: path.optional() }).parse(request.body);
+    if (presence.state) workspace.requireStateAccess(project, presence.state);
+    if (presence.path) sourcePath(presence.path);
+    collaboration.heartbeat(project, { ...presence, actor: request.access!.actor });
+    return reply.code(204).send();
+  });
+  api.get(sharedRoute, request => {
+    const ids = stateParams.parse(request.params);
+    workspace.requireStateAccess(ids.project, ids.state);
+    const query = z.object({ path, known: z.coerce.number().int().min(0).optional(), vector: stateVector }).parse(request.query);
+    return collaboration.view({ ...ids, path: sourcePath(query.path) }, query.known, query.vector);
+  });
+  api.post(sharedRoute, async request => {
+    const ids = stateParams.parse(request.params);
+    workspace.requireStateAccess(ids.project, ids.state, true);
+    const key = { ...ids, path: sourcePath(z.object({ path }).parse(request.body).path) };
+    const source = await workspace.file(key.project, key.state, key.path);
+    requireCurrentRole(request, ids.project, 'contributor');
+    return collaboration.open(key, source.content);
+  });
+  api.put(sharedRoute, request => {
+    const ids = stateParams.parse(request.params);
+    workspace.requireStateAccess(ids.project, ids.state, true);
+    const body = z.object({ path, known: documentVersion, client: id,
+      update: z.string().max(768 * 1024).regex(base64).optional(), cursor: cursor.optional(), vector: stateVector }).parse(request.body);
+    const key = { ...ids, path: sourcePath(body.path) };
+    collaboration.heartbeat(key.project, { client: body.client, state: key.state, path: key.path, cursor: body.cursor, actor: request.access!.actor });
+    return body.update ? collaboration.sync(key, body.update, body.known, body.vector) : collaboration.view(key, body.known, body.vector);
+  });
+  api.post(sharedRoute + '/publish', request => {
+    const ids = stateParams.parse(request.params);
+    workspace.requireStateAccess(ids.project, ids.state, true);
+    const body = z.object({ path, version: documentVersion }).parse(request.body);
+    const key = { ...ids, path: sourcePath(body.path) };
+    return collaboration.publish(key, body.version, () => workspace.file(key.project, key.state, key.path),
+      (text, base) => workspace.save(key.project, key.state, key.path, text, base,
+        () => requireCurrentRole(request, ids.project, 'contributor')));
+  });
+  api.get('/api/projects/:project/states/:state/files', request => {
+    const { project, state } = fileParams.parse(request.params);
+    return workspace.files(project, state);
+  });
+  api.get('/api/projects/:project/states/:state/file', request => {
+    const { project, state } = fileParams.parse(request.params);
+    return workspace.file(project, state, z.object({ path }).parse(request.query).path);
+  });
+  api.put('/api/projects/:project/states/:state/file', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { path, content, revision } = draft.parse(request.body);
+    return workspace.save(project, state, path, content, revision,
+      () => requireCurrentRole(request, project, 'contributor'));
+  });
+  api.post('/api/projects/:project/states/:state/file-operation', request => {
+    const { project, state } = stateParams.parse(request.params);
+    const operation = fileOperation.parse(request.body);
+    return workspace.transform(project, state, operation, operation.preview);
+  });
+  api.get('/api/projects/:project/states/:state/application-preview/runtime', request => {
+    const { project, state } = fileParams.parse(request.params);
+    return workspace.applicationRuntime(project, { state }, z.object({ revision }).parse(request.query).revision);
+  });
+  api.get('/api/projects/:project/states/:state/application-preview', request => {
+    const { project, state } = fileParams.parse(request.params);
+    const query = z.object({ entry: path.default('index.html'), revision: revision.optional() }).parse(request.query);
+    return workspace.applicationPreview(project, { state }, query.entry, query.revision);
+  });
+  api.get('/api/projects/:project/states/:state/diff', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    return { diff: await workspace.diff(project, state, z.object({ path: path.optional() }).parse(request.query).path) };
+  });
+  api.post('/api/projects/:project/states/:state/impact', request => {
+    const { project, state } = stateParams.parse(request.params);
+    return workspace.impact(project, state, draft.nullish().parse(request.body) ?? undefined);
+  });
+  api.get('/api/projects/:project/states/:state/analysis-jobs/latest', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { revision } = await workspace.analysisTarget(project, state);
+    return jobs.latest(project, state, revision);
+  });
+  api.post('/api/projects/:project/states/:state/analysis-jobs', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    const target = await workspace.analysisTarget(project, state);
+    return jobs.enqueue(project, state, target.base, target.revision);
+  });
+  api.delete('/api/projects/:project/states/:state/analysis-jobs/:job', request => {
+    const { project, state, job } = stateParams.extend({ job: id }).parse(request.params);
+    return jobs.cancel(project, state, job);
+  });
+  api.get(stateRoute + '/checks', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { revision } = await workspace.analysisTarget(project, state);
+    return checks.status(project, stateCheckTarget(state, revision), true);
+  });
+  api.post(stateRoute + '/checks', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { revision: selected } = z.object({ revision }).parse(request.body);
+    workspace.requireStateAccess(project, state, true);
+    const { revision: current } = await workspace.analysisTarget(project, state);
+    if (selected !== current) throw new InputError('The state has moved. Reload before running checks.', 409);
+    return checks.enqueue(project, stateCheckTarget(state, current), current, true);
+  });
+  api.delete(stateRoute + '/checks', async request => {
+    const { project, state } = stateParams.parse(request.params);
+    const { revision: selected } = z.object({ revision }).parse(request.body);
+    const { revision: current } = await workspace.analysisTarget(project, state);
+    if (selected !== current) throw new InputError('The state has moved. Reload before cancelling checks.', 409);
+    return checks.cancel(project, stateCheckTarget(state, current));
+  });
+  api.get('/api/projects/:project/approvals', request => {
+    const { project } = projectParams.parse(request.params);
+    const { limit, offset } = z.object({
+      limit: z.coerce.number().int().min(1).max(50).default(15),
+      offset: z.coerce.number().int().min(0).max(10_000).default(0),
+    }).parse(request.query);
+    return workspace.approvals(project, limit, offset);
+  });
+  async function pipSnapshot(projectId: string, actor: string): Promise<PipSnapshot> {
+    const project = await workspace.project(projectId);
+    const changed = project.states.filter(state => !state.archived && state.changes.length);
+    const reports = new Map(changed.flatMap(state => {
+      const analysis = jobs.latest(projectId, state.id, state.head);
+      return analysis?.status === 'complete' && analysis.report ? [[state.id, analysis.report] as const] : [];
+    }));
+    const integrations = workspace.integrations(projectId);
+    const results = checks.candidateResults(projectId, integrations.filter(report => !report.approved).map(report => report.id));
+    const tasks = pip.tasks(projectId);
+    const milestones = pip.milestones(projectId);
+    const findings = evaluatePip({ project, observedAt: new Date().toISOString(), reports, integrations,
+      checks: results, checksRequired: options.runner?.required === true, tasks, milestone: milestones.find(item => item.status === 'active') });
+    const dispositions = pip.dispositions(projectId, actor);
+    return { findings: findings.map(finding => ({ ...finding, disposition: dispositions.get(finding.id) })),
+      tasks, milestones, history: pip.history(projectId, actor), people: [adminActor, ...members.projectPeople(projectId)], activity: timeline.list(projectId),
+      coverage: { currentReports: reports.size, changedStates: changed.length, checksConfigured: Boolean(profile), required: options.runner?.required === true } };
+  }
+  api.get(pipRoute, request => pipSnapshot(projectParams.parse(request.params).project, request.access!.actor.id));
+  api.put(pipResponseRoute, async request => {
+    const { project, finding } = projectParams.extend({ finding: z.string().regex(/^[0-9a-f]{32}$/) }).parse(request.params);
+    const { disposition } = z.object({ disposition: z.enum(['acknowledged', 'dismissed']) }).parse(request.body);
+    const actor = request.access!.actor.id;
+    const current = (await pipSnapshot(project, actor)).findings.find(item => item.id === finding);
+    if (!current) throw new InputError('This finding is no longer current', 409);
+    if (current.severity === 'blocker' && disposition === 'dismissed') throw new InputError('Required blockers can be acknowledged', 409);
+    pip.respond(project, actor, finding, disposition);
+    return { disposition };
+  });
+  const taskFields = z.object({ title: z.string().trim().min(1).max(140), target: path,
+    state: id.optional(), assignee: z.union([id, z.literal(adminActor.id)]).optional(),
+    status: z.enum(['open', 'in_progress', 'done']).default('open'),
+    milestone: id.optional(), dependsOn: id.optional(), criteria: z.string().max(800).optional(),
+    decision: z.string().max(800).optional(),
+    pullRequest: z.string().max(220).regex(/^https:\/\/github\.com\/[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}\/pull\/[1-9]\d{0,14}$/i).optional() });
+  function verifyTask(project: string, task: z.infer<typeof taskFields>) {
+    workspace.requireProjectAccess(project);
+    sourcePath(task.target);
+    if (task.state) workspace.requireStateAccess(project, task.state);
+    if (task.assignee && task.assignee !== adminActor.id && !members.canReadProject(task.assignee, project)) {
+      throw new InputError('Assign the work item to a member of this project', 422);
+    }
+    return task;
+  }
+  api.post(pipRoute + '/tasks', request => {
+    const { project } = projectParams.parse(request.params);
+    return pip.save(project, request.access!.actor.id, verifyTask(project, taskFields.parse(request.body)));
+  });
+  api.put(pipRoute + '/tasks/:task', request => {
+    const { project, task } = projectParams.extend({ task: id }).parse(request.params);
+    const { updatedAt, ...fields } = taskFields.extend({ updatedAt: z.iso.datetime() }).parse(request.body);
+    return pip.save(project, request.access!.actor.id, verifyTask(project, fields), { id: task, updatedAt });
+  });
+  api.post(pipRoute + '/milestones', request => {
+    const { project } = projectParams.parse(request.params);
+    workspace.requireProjectAccess(project);
+    return pip.createMilestone(project, request.access!.actor.id, z.object({ title: name }).parse(request.body).title);
+  });
+  api.post(pipRoute + '/milestones/:milestone/complete', request => {
+    const { project, milestone } = projectParams.extend({ milestone: id }).parse(request.params);
+    workspace.requireProjectAccess(project);
+    return pip.completeMilestone(project, request.access!.actor.id, milestone);
+  });
+  api.get('/api/projects/:project/integrations', request => workspace.integrations(projectParams.parse(request.params).project));
+  api.get(integrationsRoute + '/:report', request => {
+    const { project, report } = reportParams.parse(request.params);
+    return workspace.integrationReport(project, report);
+  });
+  api.post('/api/projects/:project/integrations', request => {
+    const { project } = projectParams.parse(request.params);
+    const { states, selected } = z.object({
+      states: z.array(id).min(1).max(12).refine(ids => new Set(ids).size === ids.length),
+      selected: z.record(id, z.array(path).min(1).max(100).refine(paths => new Set(paths).size === paths.length)).default({}),
+    }).refine(body => Object.keys(body.selected).every(key => body.states.includes(key))).parse(request.body);
+    return workspace.preview(project, states, selected);
+  });
+  api.post('/api/projects/:project/integrations/:report/notes', request => {
+    const { project, report } = reportParams.parse(request.params);
+    return workspace.note(project, report, z.object({ text: z.string().trim().min(1).max(2_000) }).parse(request.body).text, request.access!.actor);
+  });
+  api.get('/api/projects/:project/integrations/:report/application-preview/runtime', request => {
+    const { project, report } = reportParams.parse(request.params);
+    return workspace.applicationRuntime(project, { report }, z.object({ revision }).parse(request.query).revision);
+  });
+  api.get('/api/projects/:project/integrations/:report/application-preview', request => {
+    const { project, report } = reportParams.parse(request.params);
+    const query = z.object({ entry: path.default('index.html'), revision: revision.optional() }).parse(request.query);
+    return workspace.applicationPreview(project, { report }, query.entry, query.revision);
+  });
+  api.get('/api/projects/:project/integrations/:report/diff', request => {
+    const { project, report } = reportParams.parse(request.params);
+    return workspace.candidatePatch(project, report, z.object({ path }).parse(request.query).path);
+  });
+  api.post('/api/projects/:project/integrations/:report/resolve', request => {
+    const { project, report } = reportParams.parse(request.params);
+    const { edits } = z.object({ edits: conflictEdits }).parse(request.body);
+    return workspace.resolveIntegration(project, report, edits);
+  });
+  api.get('/api/projects/:project/integrations/:report/checks', request => {
+    const { project, report } = reportParams.parse(request.params);
+    workspace.requireIntegration(project, report);
+    return checks.status(project, report);
+  });
+  api.post('/api/projects/:project/integrations/:report/checks', async request => {
+    const { project, report } = reportParams.parse(request.params);
+    if (!profile) throw new InputError('An isolated check runner is not configured', 503);
+    return checks.enqueue(project, report, await workspace.checkCandidate(project, report));
+  });
+  api.delete('/api/projects/:project/integrations/:report/checks', request => {
+    const { project, report } = reportParams.parse(request.params);
+    workspace.requireIntegration(project, report);
+    return checks.cancel(project, report);
+  });
+  api.post('/api/runner/claim', runnerRoute, request => {
+    return { job: checks.claim(z.object({ profile: checkProfile }).parse(request.body).profile) };
+  });
+  api.get('/api/runner/jobs/:job/archive', runnerRoute, async (request, reply) => {
+    const { job } = z.object({ job: id }).parse(request.params);
+    const lease = id.parse(request.headers['x-dualstate-lease']);
+    const row = checks.leased(job, lease);
+    if (archiveResponses.size >= 2 || archiveResponses.has(job)) {
+      throw new InputError('Archive export capacity reached', 429);
+    }
+    archiveResponses.add(job);
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      archiveResponses.delete(job);
+    };
+    try {
+      const target = checkTarget(row.report);
+      const archive = target
+        ? await workspace.exportStateCheck(row.project, target.state, row.revision)
+        : await workspace.exportCandidate(row.project, row.report, row.revision);
+      const checksum = createHash('sha256').update(archive).digest('hex');
+      checks.recordArchive(job, lease, checksum);
+      reply.raw.once('close', release);
+      reply.raw.once('finish', release);
+      reply.raw.setTimeout(30_000, () => reply.raw.destroy());
+      return reply.header('X-Content-SHA256', checksum).type('application/x-tar').send(archive);
+    } catch (issue) {
+      release();
+      throw issue;
+    }
+  });
+  api.get('/api/runner/jobs/:job/lease', runnerRoute, (request, reply) => {
+    const { job } = z.object({ job: id }).parse(request.params);
+    checks.leased(job, id.parse(request.headers['x-dualstate-lease']));
+    return reply.code(204).send();
+  });
+  api.post('/api/runner/jobs/:job/result', runnerRoute, request => {
+    const { job } = z.object({ job: id }).parse(request.params);
+    const lease = id.parse(request.headers['x-dualstate-lease']);
+    const payload = z.object({ revision, checksum: z.string().regex(/^[0-9a-f]{64}$/).nullable(), outcome: checkOutcome }).strict()
+      .parse(request.body);
+    const row = checks.leased(job, lease);
+    const result = checks.finish(job, lease, payload.revision, payload.checksum, payload.outcome);
+    const target = checkTarget(row.report);
+    events.publish({ project: row.project });
+    try {
+      timeline.add({ project: row.project, actor: 'Isolated runner', action: 'checks_finished',
+        state: target?.state, report: target ? undefined : row.report, revision: row.revision });
+    } catch (issue) { console.error('DualState activity record failed', issue instanceof Error ? issue.name : 'UnknownError'); }
+    return result;
+  });
+  function requireCurrentRole(request: FastifyRequest, project: string, minimum: keyof typeof rolePower) {
+    const current = request.principal && auth.access(request.principal);
+    if (!current) throw new InputError('Workspace session expired', 401);
+    const role = current.roles[project];
+    if (current.actor.id !== request.access?.actor.id || (!current.admin && (!role || rolePower[role] < rolePower[minimum]))) {
+      throw new InputError('Project authorization is no longer active', 403);
+    }
+  }
+
+  api.post(integrationsRoute + '/:report/review', request => {
+    const { project, report } = reportParams.parse(request.params);
+    const body = z.object({ candidate: revision, decision: z.enum(['looks_good', 'needs_changes']) }).parse(request.body);
+    return workspace.reviewIntegration(project, report, body.candidate, body.decision, request.access!.actor,
+      () => requireCurrentRole(request, project, 'maintainer'));
+  });
+  api.post('/api/projects/:project/integrations/:report/approve', request => {
+    const { project, report } = reportParams.parse(request.params);
+    const { candidate } = z.object({ candidate: revision }).parse(request.body);
+    return workspace.approve(project, report, candidate, request.access!.actor, () => {
+      requireCurrentRole(request, project, 'maintainer');
+      checks.assertPassed(project, report, candidate);
+    });
+  });
+  if (options.github && options.githubWebhookSecret) {
+    const installation = options.github.installationId;
+    await registerGitHubWebhooks(api, options.githubWebhookSecret, installation, (delivery, repo, branch, revision) => {
+      for (const project of workspace.recordGitHubUpdate(installation, repo, branch, revision, delivery)) events.publish({ project });
+    });
+  }
+  if (options.webRoot) await api.register(serveStatic, { root: options.webRoot, index: 'index.html' });
+  return api;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.umask(0o077);
+  const host = process.env.DUALSTATE_HOST ?? '127.0.0.1';
+  const token = process.env.DUALSTATE_TOKEN || undefined;
+  const supabaseConfig = readSupabaseConfig(process.env);
+  if ((!['127.0.0.1', '::1'].includes(host) && !token && !supabaseConfig) || (token && token.length < 24)) {
+    throw new Error('Set a high-entropy DUALSTATE_TOKEN of at least 24 characters for network access');
+  }
+  const runnerToken = process.env.DUALSTATE_RUNNER_TOKEN;
+  const runnerProfile = process.env.DUALSTATE_CHECK_PROFILE;
+  const requireChecks = process.env.DUALSTATE_REQUIRE_CHECKS === '1';
+  if ((runnerToken || runnerProfile || requireChecks) && (!runnerToken || !runnerProfile)) {
+    throw new Error('Set both DUALSTATE_RUNNER_TOKEN and DUALSTATE_CHECK_PROFILE before enabling candidate checks');
+  }
+  const api = await createApi({
+    supabase: supabaseConfig && new SupabaseAuth(supabaseConfig),
+    github: await configuredGitHub(process.env),
+    githubPublish: process.env.DUALSTATE_GITHUB_ALLOW_PUBLISH === '1',
+    githubWebhookSecret: process.env.DUALSTATE_GITHUB_WEBHOOK_SECRET,
+    requestsPerMinute: Number(process.env.DUALSTATE_REQUESTS_PER_MINUTE ?? 600),
+    runner: runnerToken && runnerProfile ? { token: runnerToken, profile: runnerProfile, required: requireChecks } : undefined,
+    root: resolve(process.env.DUALSTATE_DATA ?? '../../.dualstate'),
+    token, webRoot: process.env.DUALSTATE_WEB_ROOT ? resolve(process.env.DUALSTATE_WEB_ROOT) : undefined,
+  });
+  const address = await api.listen({ host, port: Number(process.env.DUALSTATE_PORT ?? 3001) });
+  console.log('DualState API listening at ' + address);
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void api.close(); });
+}
