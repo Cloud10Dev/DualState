@@ -1,22 +1,29 @@
+# syntax=docker/dockerfile:1.7
 FROM node:24.22.3-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json .npmrc ./
+COPY apps/api/package.json apps/api/
 COPY apps/web/package.json apps/web/
-RUN npm ci
+COPY packages/shared/package.json packages/shared/
+RUN --mount=type=secret,id=npm_ca,required=false \
+    if [ -f /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi; npm ci
 COPY . .
 ARG VITE_SUPABASE_URL
 ARG VITE_SUPABASE_PUBLISHABLE_KEY
 ENV VITE_SUPABASE_URL=$VITE_SUPABASE_URL \
     VITE_SUPABASE_PUBLISHABLE_KEY=$VITE_SUPABASE_PUBLISHABLE_KEY
-RUN npm run build
+RUN --mount=type=secret,id=npm_ca,required=false \
+    if [ -f /run/secrets/npm_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/npm_ca; fi; \
+    npm run build && npm prune --omit=dev
 
 FROM node:24.22.3-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends git util-linux && rm -rf /var/lib/apt/lists/* \
+    && mkdir /data && chown node:node /data
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
-COPY package.json ./package.json
-COPY apps/web/package.json ./apps/web/package.json
-COPY apps/web/vite.config.ts ./apps/web/vite.config.ts
-COPY --from=build /app/apps/web/dist ./apps/web/dist
-WORKDIR /app/apps/web
-EXPOSE 3000
-CMD ["sh", "-c", "node /app/node_modules/vite/bin/vite.js preview --host 0.0.0.0 --port ${PORT:-3000}"]
+COPY --from=build /app/apps/api/dist ./api
+COPY --from=build /app/apps/web/dist ./web
+ENV DUALSTATE_HOST=0.0.0.0 DUALSTATE_DATA=/tmp/dualstate DUALSTATE_WEB_ROOT=/app/web
+EXPOSE 3001
+USER node
+CMD ["sh", "-c", "DUALSTATE_PORT=${PORT:-3001} node /app/api/server.js"]

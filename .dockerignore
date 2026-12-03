@@ -1,8 +1,8 @@
-node_modules/
-apps/web/dist/
-.vercel/
-.git/
-.env*
-.dualstate/
-test-results/
-playwright-report/
+.git
+.env
+.dualstate
+node_modules
+**/node_modules
+**/dist
+playwright-report
+test-results

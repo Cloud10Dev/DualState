@@ -1,6 +1,6 @@
 # Architecture
 
-The current web app is a React and TypeScript single-page application built with Vite. It is deployed as static assets. Browser authentication and data access use the Supabase JavaScript client with a publishable key.
+The web app is a React and TypeScript single-page application built with Vite. It contains a public landing/profile/team area and an integrated repository workspace. The same-origin Fastify API serves the built UI and `/api` endpoints. The API reads the current Supabase access token from each request, including event-stream connections.
 
 ## Identity and profiles
 
@@ -18,6 +18,12 @@ public.team_invites stores a random invitation token’s SHA-256 hash, optional 
 
 RLS is enabled on profiles, teams, team members, and invitations. Helper functions in private check membership and roles without exposing team rows to other users. The private schema is not part of the Supabase Data API exposed schema list. The public invite wrapper is granted only to authenticated.
 
+## Repository workspace
+
+The API uses the Supabase token only to verify identity. It checks project permissions against its own runtime grants; a valid login alone grants no repository access. Workspace administration is configured by the Supabase subject allow list, and members are explicitly linked or invited to projects. The current API stores Git repositories, states, revisions, approvals, Yjs drafts, presence, activity, and Pip records in Git worktrees and local SQLite files under `DUALSTATE_DATA`.
+
+GitHub public import uses HTTPS Git access. Private repository browsing and pull request publication require a separately installed GitHub App with narrow repository permissions. Supabase GitHub OAuth sign-in does not grant GitHub App access. The API's same-origin `/api` contract, authorization roles, conflict behavior, and error responses are documented in [the frontend integration contract](docs/FRONTEND_INTEGRATION_CONTRACT.md).
+
 ## Deliberate limits
 
-The current app does not include project Git state management, team email delivery, Stripe checkout, paid subscription records, or background billing events. The landing page’s plan cards are informational until a payment provider is configured and connected.
+Pip evaluates repository findings and team tasks but does not execute a coding agent or invoke an AI provider. There is no BYOK model invocation or subscription/billing API. Vite runtime previews are detected as unavailable; static HTML previews are supported. Candidate checks need the separately deployed isolated runner. Automatic merging is not implemented: an authorized maintainer approves a current candidate after configured required checks pass, and the API advances the stable Git state. The API's SQLite and Git data need durable storage and a single API process; Vercel container filesystem writes are suitable only for short-lived preview data, not persistent collaboration state.

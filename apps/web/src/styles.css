@@ -93,6 +93,8 @@ button:disabled { opacity: .58; cursor: not-allowed !important; }
 .hero-note { display: flex; align-items: center; justify-content: center; gap: 7px; color: #737d78; margin-top: 17px; font-size: 10px; }
 .hero-note svg { color: var(--green); }
 .hero-preview { width: min(790px, calc(100% - 34px)); height: 210px; margin: 51px auto 0; border: 1px solid rgba(255,255,255,.12); border-radius: 19px; background: linear-gradient(135deg, rgba(28,36,39,.84), rgba(11,15,20,.96)); box-shadow: 0 28px 80px rgba(0,0,0,.62), 0 0 80px rgba(75,218,98,.06); position: relative; text-align: left; overflow: hidden; }
+.hero-preview { animation: preview-drift 8s ease-in-out infinite; }
+.preview-online { color: #a9efb2; }
 .preview-top { height: 40px; display: flex; align-items: center; justify-content: space-between; padding: 0 15px; border-bottom: 1px solid var(--line); color: #8b9691; font-size: 9px; }
 .preview-dots { display: flex; gap: 5px; }
 .preview-dots i { width: 6px; height: 6px; background: #49514d; border-radius: 50%; }
@@ -130,6 +132,9 @@ button:disabled { opacity: .58; cursor: not-allowed !important; }
 .check-list span { display: flex; align-items: center; gap: 8px; }
 .check-list svg { color: var(--green); }
 .showcase-board { min-height: 350px; border: 1px solid var(--line-strong); border-radius: 20px; padding: 18px; background: radial-gradient(ellipse at 70% 20%, rgba(75,218,98,.075), transparent 45%), #10161d; box-shadow: 0 26px 70px rgba(0,0,0,.25); }
+.showcase-board, .pain-card, .feature-card, .price-card { transition: transform .24s ease, border-color .24s ease, box-shadow .24s ease; }
+.pain-card:hover, .feature-card:hover, .price-card:hover { transform: translateY(-4px); border-color: rgba(75,218,98,.32); box-shadow: 0 16px 42px rgba(0,0,0,.22), 0 0 28px rgba(75,218,98,.045); }
+.showcase-board:hover { transform: translateY(-3px); border-color: rgba(75,218,98,.34); }
 .board-head { display: flex; justify-content: space-between; align-items: center; padding-bottom: 15px; border-bottom: 1px solid var(--line); }
 .board-head b { font-size: 10px; font-weight: 600; }
 .board-head small { color: #78827d; font-size: 8px; }
@@ -407,6 +412,8 @@ button:disabled { opacity: .58; cursor: not-allowed !important; }
   .kpi-value { font-size: 21px; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .hero-preview { animation: none; }
+  .pain-card, .feature-card, .price-card, .showcase-board { transition: none; }
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
 
