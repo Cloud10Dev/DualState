@@ -6,6 +6,10 @@ export default defineConfig({
   plugins: [react()],
   server: {
     port: Number(env.DUALSTATE_WEB_PORT ?? 3000), strictPort: true,
-    proxy: { '/api': 'http://127.0.0.1:' + (env.DUALSTATE_PORT ?? '3001') },
+    proxy: {
+      '/api': 'http://127.0.0.1:' + (env.DUALSTATE_PORT ?? '3001'),
+      '/runtime-config.js': 'http://127.0.0.1:' + (env.DUALSTATE_PORT ?? '3001'),
+    },
   },
 });
+
