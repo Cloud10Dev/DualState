@@ -109,4 +109,4 @@ See [the integration handoff](docs/INTEGRATION_HANDOFF_SHAY.md), [operations gui
 
 ## Runtime browser configuration
 
-The container serves `/runtime-config.js` from its running environment so Preview and Production deployments can read `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` without rebuilding the browser bundle for each environment. Set both variables in each Vercel environment and redeploy after changing them. The endpoint exposes only a Supabase publishable key (or a legacy anon JWT); it filters out secret keys.
+The container serves `/runtime-config.js` from its running environment so Preview and Production deployments can read `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` without rebuilding the browser bundle for each environment. Set both variables in each Vercel environment and redeploy after changing them. The endpoint exposes only a Supabase publishable key (or a legacy anon JWT); it filters out secret keys. The production Content Security Policy permits the configured Supabase origin and Realtime socket, plus the supported BYOK provider endpoints.
