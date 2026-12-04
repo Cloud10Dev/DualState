@@ -106,3 +106,7 @@ npm run test:e2e
 ```
 
 See [the integration handoff](docs/INTEGRATION_HANDOFF_SHAY.md), [operations guide](OPERATIONS.md), [architecture](ARCHITECTURE.md), [security review](docs/BACKEND_SECURITY_REVIEW.md), and [design system](DESIGN_SYSTEM.md).
+
+## Runtime browser configuration
+
+The container serves `/runtime-config.js` from its running environment so Preview and Production deployments can read `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` without rebuilding the browser bundle for each environment. Set both variables in each Vercel environment and redeploy after changing them. The endpoint exposes only a Supabase publishable key (or a legacy anon JWT); it filters out secret keys.
