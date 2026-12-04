@@ -75,11 +75,27 @@ const runnerRoute = { config: { runner: true } };
 const projectRole = z.enum(['reader', 'contributor', 'maintainer']);
 const stateDetails = z.object({ name, owner: name });
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const productionCsp = [
-  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:", "img-src 'self' data:", "font-src 'self' data:",
-  "connect-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
-].join('; ');
+function productionCsp() {
+  const supabaseSources: string[] = [];
+  try {
+    const url = new URL(process.env.VITE_SUPABASE_URL ?? '');
+    if (url.protocol === 'https:') supabaseSources.push(url.origin, `wss://${url.host}`);
+  } catch { /* Leave Supabase blocked until a valid HTTPS project URL is configured. */ }
+  const connectSources = [
+    ...supabaseSources,
+    'https://api.openai.com', 'https://api.anthropic.com', 'https://openrouter.ai',
+    'https://api.x.ai', 'https://generativelanguage.googleapis.com',
+  ];
+  return [
+    "default-src 'self'", "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "worker-src 'self' blob:",
+    "img-src 'self' data: https://avatars.githubusercontent.com https://lh3.googleusercontent.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    `connect-src 'self' ${connectSources.join(' ')}`,
+    "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+  ].join('; ');
+}
 
 declare module 'fastify' {
   interface FastifyRequest { access: WorkspaceAccess | null; principal: Principal | null }
@@ -158,7 +174,7 @@ export async function createApi(options: { root: string; token?: string; webRoot
   api.addHook('onRequest', async (request, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer')
       .header('X-Frame-Options', 'DENY');
-    if (options.webRoot) reply.header('Content-Security-Policy', productionCsp);
+    if (options.webRoot) reply.header('Content-Security-Policy', productionCsp());
     if (!request.routeOptions.url?.startsWith('/api/') && !request.url.startsWith('/api/')) return;
     reply.header('Cache-Control', 'no-store');
     if (request.routeOptions.url === '/api/health') return;
