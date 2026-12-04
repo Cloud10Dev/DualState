@@ -90,6 +90,18 @@ function requireAdmin(access: WorkspaceAccess | null, configured: boolean) {
   if (!configured) throw new InputError('Configure workspace authentication before adding members', 409);
 }
 
+function browserSafeSupabaseKey(value: string | undefined) {
+  const key = value?.trim();
+  if (!key) return null;
+  if (/^sb_publishable_[A-Za-z0-9_-]+$/.test(key)) return key;
+  const [header, payload, signature, extra] = key.split('.');
+  if (!header || !payload || !signature || extra !== undefined) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { role?: unknown };
+    return claims.role === 'anon' ? key : null;
+  } catch { return null; }
+}
+
 export async function createApi(options: { root: string; token?: string; webRoot?: string; requestsPerMinute?: number;
   supabase?: SupabaseAuth;
   github?: GitHubApp;
@@ -229,6 +241,14 @@ export async function createApi(options: { root: string; token?: string; webRoot
     if (status && status >= 400 && status < 500) return reply.code(status).send({ message: 'Request could not be processed' });
     console.error('DualState request failed', error instanceof Error ? error.name : 'UnknownError');
     return reply.code(500).send({ message: 'Workspace operation failed' });
+  });
+  api.get('/runtime-config.js', async (_request, reply) => {
+    const config = {
+      supabaseUrl: process.env.VITE_SUPABASE_URL?.trim() || null,
+      supabasePublishableKey: browserSafeSupabaseKey(process.env.VITE_SUPABASE_PUBLISHABLE_KEY),
+    };
+    return reply.type('application/javascript; charset=utf-8').header('Cache-Control', 'no-store')
+      .send('window.__DUALSTATE_CONFIG__ = ' + JSON.stringify(config).replace(/</g, '\\u003c') + ';');
   });
   api.get('/api/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }));
   api.get('/api/events', (request, reply) => {
@@ -834,3 +854,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   console.log('DualState API listening at ' + address);
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void api.close(); });
 }
+
