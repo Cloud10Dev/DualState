@@ -75,11 +75,27 @@ const runnerRoute = { config: { runner: true } };
 const projectRole = z.enum(['reader', 'contributor', 'maintainer']);
 const stateDetails = z.object({ name, owner: name });
 const loopbackHosts = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
-const productionCsp = [
-  "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline'",
-  "worker-src 'self' blob:", "img-src 'self' data:", "font-src 'self' data:",
-  "connect-src 'self'", "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
-].join('; ');
+function productionCsp() {
+  const supabaseSources: string[] = [];
+  try {
+    const url = new URL(process.env.VITE_SUPABASE_URL ?? '');
+    if (url.protocol === 'https:') supabaseSources.push(url.origin, `wss://${url.host}`);
+  } catch { /* Leave Supabase blocked until a valid HTTPS project URL is configured. */ }
+  const connectSources = [
+    ...supabaseSources,
+    'https://api.openai.com', 'https://api.anthropic.com', 'https://openrouter.ai',
+    'https://api.x.ai', 'https://generativelanguage.googleapis.com',
+  ];
+  return [
+    "default-src 'self'", "script-src 'self'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "worker-src 'self' blob:",
+    "img-src 'self' data: https://avatars.githubusercontent.com https://lh3.googleusercontent.com",
+    "font-src 'self' data: https://fonts.gstatic.com",
+    `connect-src 'self' ${connectSources.join(' ')}`,
+    "object-src 'none'", "base-uri 'none'", "frame-ancestors 'none'",
+  ].join('; ');
+}
 
 declare module 'fastify' {
   interface FastifyRequest { access: WorkspaceAccess | null; principal: Principal | null }
@@ -88,6 +104,18 @@ declare module 'fastify' {
 function requireAdmin(access: WorkspaceAccess | null, configured: boolean) {
   if (!access?.admin) throw new InputError('Workspace administrator access required', 403);
   if (!configured) throw new InputError('Configure workspace authentication before adding members', 409);
+}
+
+function browserSafeSupabaseKey(value: string | undefined) {
+  const key = value?.trim();
+  if (!key) return null;
+  if (/^sb_publishable_[A-Za-z0-9_-]+$/.test(key)) return key;
+  const [header, payload, signature, extra] = key.split('.');
+  if (!header || !payload || !signature || extra !== undefined) return null;
+  try {
+    const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { role?: unknown };
+    return claims.role === 'anon' ? key : null;
+  } catch { return null; }
 }
 
 export async function createApi(options: { root: string; token?: string; webRoot?: string; requestsPerMinute?: number;
@@ -146,7 +174,7 @@ export async function createApi(options: { root: string; token?: string; webRoot
   api.addHook('onRequest', async (request, reply) => {
     reply.header('X-Content-Type-Options', 'nosniff').header('Referrer-Policy', 'no-referrer')
       .header('X-Frame-Options', 'DENY');
-    if (options.webRoot) reply.header('Content-Security-Policy', productionCsp);
+    if (options.webRoot) reply.header('Content-Security-Policy', productionCsp());
     if (!request.routeOptions.url?.startsWith('/api/') && !request.url.startsWith('/api/')) return;
     reply.header('Cache-Control', 'no-store');
     if (request.routeOptions.url === '/api/health') return;
@@ -229,6 +257,14 @@ export async function createApi(options: { root: string; token?: string; webRoot
     if (status && status >= 400 && status < 500) return reply.code(status).send({ message: 'Request could not be processed' });
     console.error('DualState request failed', error instanceof Error ? error.name : 'UnknownError');
     return reply.code(500).send({ message: 'Workspace operation failed' });
+  });
+  api.get('/runtime-config.js', async (_request, reply) => {
+    const config = {
+      supabaseUrl: process.env.VITE_SUPABASE_URL?.trim() || null,
+      supabasePublishableKey: browserSafeSupabaseKey(process.env.VITE_SUPABASE_PUBLISHABLE_KEY),
+    };
+    return reply.type('application/javascript; charset=utf-8').header('Cache-Control', 'no-store')
+      .send('window.__DUALSTATE_CONFIG__ = ' + JSON.stringify(config).replace(/</g, '\\u003c') + ';');
   });
   api.get('/api/health', { config: { rateLimit: false } }, async () => ({ status: 'ok' }));
   api.get('/api/events', (request, reply) => {
@@ -834,3 +870,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   console.log('DualState API listening at ' + address);
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { void api.close(); });
 }
+

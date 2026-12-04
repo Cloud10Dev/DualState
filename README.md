@@ -4,8 +4,8 @@ DualState is a shared workspace for people building in the same GitHub repositor
 
 ## What is connected
 
-- GitHub-only browser sign-in through Supabase Auth using PKCE. The OAuth provider credentials and redirect URLs must be configured in Supabase before sign-in works.
-- Supabase profiles, teams, team roles, and expiring invitation links, protected by Row Level Security.
+- GitHub and Google browser sign-in through Supabase Auth using PKCE, plus passwordless email sign-in links. Provider credentials and redirect URLs must be configured in Supabase before sign-in works.
+- Supabase profiles, teams, team roles, expiring invitation links, and private or team-shared AI chats, protected by Row Level Security.
 - A same-origin API that checks current Supabase access tokens and separate project grants. A signed-in person does not automatically have access to a code project.
 - Public GitHub/GitLab import and private GitHub repositories through an installed GitHub App. Publishing a reviewed candidate as a pull request needs the app's write permissions.
 - Repository states, revision-aware file saves, shared Yjs drafts and presence, file history and comparisons, activity, static previews, impact analysis, Pip findings and tasks, integration review, and approval.
@@ -15,7 +15,7 @@ The API stores repositories, project grants, shared drafts, and activity in a lo
 
 ## Product limits
 
-The current backend does not execute BYOK AI agents, provide billing or subscription checkout, serve a live Vite development preview, or automatically merge changes. Pip reports repository findings and coordinates tasks; it does not run an AI coding agent. Static HTML preview and repository changes work within the API's documented limits. Required checks remain unavailable until the isolated runner has been installed and configured. See [the integration contract](docs/FRONTEND_INTEGRATION_CONTRACT.md) for routes and capabilities.
+The AI builder sends BYOK requests directly from the browser to OpenAI, Anthropic, OpenRouter, xAI, or Google. It can use one selected repository file as context and prepare an explicitly approved single-file workspace draft. It does not yet run a multi-step tool agent, edit multiple files in one operation, provide billing or subscription checkout, serve a live Vite preview, or automatically merge changes. The established repository workspace still provides the review, checks, preview, comparison, and GitHub publishing flows described in [the integration contract](docs/FRONTEND_INTEGRATION_CONTRACT.md).
 
 ## Run locally
 
@@ -33,7 +33,7 @@ Open `http://localhost:3000`. Add `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISH
 
 The target project is `gziorzotbgxtkikoamfv` (`https://gziorzotbgxtkikoamfv.supabase.co`). The migration `supabase/migrations/20261203000100_profiles_teams_invites.sql` is already applied there and defines profiles, teams, memberships, and invitations with RLS.
 
-The app starts GitHub OAuth with Supabase Auth using PKCE. It returns to the current app origin (`https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/` for the staging Preview, or `http://localhost:3000/` locally). Invite links preserve their code in the query string, for example `/?invite=<code>`.
+The app starts GitHub or Google OAuth with Supabase Auth using PKCE, or sends a passwordless email link with `signInWithOtp`. Each method returns to the current app origin (`http://localhost:3000/` locally). Invite links preserve their code in the query string, for example `/?invite=<code>`.
 
 Create a GitHub OAuth App (for example, `DualState Staging`) with these settings:
 
@@ -43,7 +43,7 @@ Homepage URL: https://dual-state-git-feat-shay-ui-backend-integration-ashen-stud
 Authorization callback URL: https://gziorzotbgxtkikoamfv.supabase.co/auth/v1/callback
 ```
 
-In Supabase Authentication → Sign In / Providers → GitHub, enable GitHub and enter this OAuth App's client ID and client secret. The callback configured in GitHub is Supabase's callback above; Supabase then returns the browser to the app URL.
+In Supabase Authentication → Sign In / Providers, enable GitHub and Google and enter the matching provider credentials. Use the Supabase callback URL above in each provider's OAuth app; Supabase then returns the browser to the app URL. Enable Email for passwordless sign-in and configure the email template to send a confirmation link.
 
 In Supabase Authentication → URL Configuration, set the staging Site URL to:
 
@@ -51,14 +51,15 @@ In Supabase Authentication → URL Configuration, set the staging Site URL to:
 https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/
 ```
 
-Add these Redirect URLs so local development, staging, and invitation redirects are accepted:
+Add these Redirect URLs for local development and the existing staging preview:
 
 ```text
 http://localhost:3000/**
+http://127.0.0.1:3000/**
 https://dual-state-git-feat-shay-ui-backend-integration-ashen-studio.vercel.app/**
 ```
 
-Keep Email and all other providers disabled if GitHub is the only allowed login. The frontend requests only GitHub `read:user user:email` scopes. This login does not grant repository access: private repository access and pull request publishing use a separately installed GitHub App, described below. Never put the OAuth client secret in Vercel's `VITE_` variables or in the repository.
+The frontend requests only GitHub `read:user user:email` scopes. Signing in does not grant repository access: private repository access and pull request publishing use a separately installed GitHub App, described below. Never put an OAuth client secret in a `VITE_` variable or in the repository.
 
 The Vite build uses these browser-safe variables:
 
@@ -78,6 +79,8 @@ DUALSTATE_DATA=<persistent writable directory>
 ```
 
 Use an ES256 or RS256 Supabase JWT signing key. Keep `DUALSTATE_TOKEN` unset in Supabase mode. Add the first operator's verified Supabase user UUID to `DUALSTATE_SUPABASE_ADMINS`; the app then uses that user's signed session to create projects and grant access. Never put a Supabase secret or service-role key in a `VITE_` variable.
+
+The existing migration `20261203000100_profiles_teams_invites.sql` creates the profile and team system. Apply `20261203000200_ai_workspaces.sql` after it to create shared chat history, mention targets, and row-level access for personal and team conversations. The new chat page displays an in-app setup notice until that migration is applied. BYOK provider keys stay in the current browser tab's session storage; they are not saved to Supabase or included in chat rows, and are cleared when the user signs out.
 
 ## GitHub repository access
 
@@ -104,3 +107,6 @@ npm run test:e2e
 
 See [the integration handoff](docs/INTEGRATION_HANDOFF_SHAY.md), [operations guide](OPERATIONS.md), [architecture](ARCHITECTURE.md), [security review](docs/BACKEND_SECURITY_REVIEW.md), and [design system](DESIGN_SYSTEM.md).
 
+## Runtime browser configuration
+
+The container serves `/runtime-config.js` from its running environment so Preview and Production deployments can read `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` without rebuilding the browser bundle for each environment. Set both variables in each Vercel environment and redeploy after changing them. The endpoint exposes only a Supabase publishable key (or a legacy anon JWT); it filters out secret keys. The production Content Security Policy permits the configured Supabase origin and Realtime socket, plus the supported BYOK provider endpoints.

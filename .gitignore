@@ -3,6 +3,7 @@ dist/
 .dualstate/
 .tmp/
 .env
+.env.local
 test-results/
 playwright-report/
 *.tsbuildinfo

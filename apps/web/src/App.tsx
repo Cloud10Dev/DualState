@@ -4,12 +4,13 @@ import {
   Activity, ArrowRight, BadgeCheck, Bell, Building2, Check, CheckCircle2,
   ChevronDown, ChevronRight, Clock3, Copy, CreditCard, ExternalLink, FileText, FolderKanban,
   Home, Layers3, Link2, LoaderCircle, LogOut, Mail, Menu, Plus,
-  Search, Settings, Shield, ShieldCheck, Sparkles, Users, X
+  Search, Settings, Shield, ShieldCheck, Sparkles, Users, WandSparkles, X
 } from "lucide-react";
 import { supabase } from "./lib/supabase";
 import { CollaborationApp } from "./CollaborationApp";
+import { AiStudio } from "./AiStudio";
 
-type Page = "home" | "teams" | "activity" | "profile" | "settings" | "studio";
+type Page = "home" | "teams" | "activity" | "profile" | "settings" | "studio" | "repositories";
 type Profile = {
   id: string;
   username: string | null;
@@ -57,6 +58,10 @@ function nameFor(user: User, profile?: Profile | null) {
 function avatarFor(user: User, profile?: Profile | null) {
   return profile?.avatar_url || user.user_metadata?.avatar_url || user.user_metadata?.picture || "";
 }
+function authProviderName(user: User) {
+  const provider = user.app_metadata?.provider;
+  return provider === "github" ? "GitHub" : provider === "google" ? "Google" : "Email";
+}
 function dateShort(value: string) {
   return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
 }
@@ -75,7 +80,7 @@ function Logo({ compact = false }: { compact?: boolean }) {
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const [page, setPage] = useState<Page>("home");
+  const [page, setPage] = useState<Page>("studio");
   const [profile, setProfile] = useState<Profile | null>(null);
   const [teams, setTeams] = useState<Team[]>([]);
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(null);
@@ -96,10 +101,15 @@ export default function App() {
       return;
     }
     void supabase.auth.getSession().then(({ data }) => {
+      if (data.session?.access_token) sessionStorage.setItem("dualstate-token", data.session.access_token);
+      else sessionStorage.removeItem("dualstate-token");
       setSession(data.session);
       setAuthLoading(false);
     }).catch(() => setAuthLoading(false));
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => {
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      if (nextSession?.access_token) sessionStorage.setItem("dualstate-token", nextSession.access_token);
+      else sessionStorage.removeItem("dualstate-token");
+      if (event === "SIGNED_IN") setPage("studio");
       setSession(nextSession);
       setAuthLoading(false);
     });
@@ -174,34 +184,44 @@ export default function App() {
     })();
   }, [session?.user, inviteCode, loadWorkspace, notify]);
 
-  const startWithGitHub = useCallback(async () => {
+  const startWithOAuth = useCallback(async (provider: "github" | "google") => {
     if (!supabase) {
       notify("Connect the Supabase URL and publishable key to turn on sign-in.", "warning");
       return;
     }
     const nextUrl = window.location.origin + (inviteCode ? "/?invite=" + encodeURIComponent(inviteCode) : "/");
     const { error } = await supabase.auth.signInWithOAuth({
-      provider: "github",
-      options: { redirectTo: nextUrl, scopes: "read:user user:email" },
+      provider,
+      options: { redirectTo: nextUrl, ...(provider === "github" ? { scopes: "read:user user:email" } : {}) },
     });
     if (error) notify(error.message, "warning");
   }, [inviteCode, notify]);
+
+  const sendEmailLink = useCallback(async (email: string) => {
+    if (!supabase) throw new Error("Connect the Supabase URL and publishable key to turn on sign-in.");
+    const emailRedirectTo = window.location.origin + (inviteCode ? "/?invite=" + encodeURIComponent(inviteCode) : "/");
+    const { error } = await supabase.auth.signInWithOtp({ email, options: { emailRedirectTo } });
+    if (error) throw error;
+  }, [inviteCode]);
 
   const signOut = useCallback(async () => {
     if (!supabase) return;
     const { error } = await supabase.auth.signOut();
     if (error) notify(error.message, "warning");
     else {
+      const byokPrefix = session?.user.id ? "dualstate-byok-" + session.user.id + "-" : "";
+      if (byokPrefix) for (const key of Object.keys(sessionStorage)) if (key.startsWith(byokPrefix)) sessionStorage.removeItem(key);
       setPage("home");
       notify("You’re signed out.");
     }
-  }, [notify]);
+  }, [notify, session?.user.id]);
 
   if (authLoading) return <div className="loading-screen" aria-label="Loading DualState"><div className="loading-mark" /></div>;
 
   if (!session) {
     return <>
-      <Landing onStart={startWithGitHub} inviteMode={Boolean(inviteCode)} />
+      <Landing onGitHub={() => void startWithOAuth("github")} onGoogle={() => void startWithOAuth("google")}
+        onEmail={sendEmailLink} inviteMode={Boolean(inviteCode)} />
       {toast && <Toast toast={toast} />}
     </>;
   }
@@ -227,12 +247,16 @@ export default function App() {
   );
 }
 
-function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boolean }) {
+function Landing({ onGitHub, onGoogle, onEmail, inviteMode }: {
+  onGitHub: () => void; onGoogle: () => void; onEmail: (email: string) => Promise<void>; inviteMode: boolean;
+}) {
   const [openFaq, setOpenFaq] = useState<number | null>(0);
+  const [authOpen, setAuthOpen] = useState(false);
+  const openAuth = () => setAuthOpen(true);
   const faqs = [
     ["What is DualState?", "A shared GitHub workspace where teammates work in parallel, see live file activity, compare changes, and review a combined preview before it lands."],
-    ["How do I join a project?", "Open a project invite and sign in with GitHub. Access is scoped to the invite, and Pip helps everyone understand what changed."],
-    ["Which sign-in methods are available?", "DualState is designed for GitHub sign-in. Your GitHub name and avatar help fill in your profile so you can get started quickly."],
+    ["How do I join a project?", "Open an invite and sign in with GitHub, Google, or an email link. Access is scoped to the team or project that invited you."],
+    ["Which sign-in methods are available?", "Use GitHub, Google, or an email sign-in link. Connect a GitHub repository after you enter your workspace."],
     ["How are changes merged?", "Work happens in separate Git-backed states. DualState combines selected states into a candidate, checks for conflicts, and lets maintainers review the preview before approval."],
   ];
   return (
@@ -251,8 +275,8 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
             <a href="#faq">FAQ</a>
           </nav>
           <div className="topnav-actions">
-            <button className="button ghost" onClick={onStart}>Sign in</button>
-            <button className="button primary small" onClick={onStart}>{inviteMode ? "Accept invite" : "Get started"} <ArrowRight size={14} /></button>
+            <button className="button ghost" onClick={openAuth}>Sign in</button>
+            <button className="button primary small" onClick={openAuth}>{inviteMode ? "Accept invite" : "Get started"} <ArrowRight size={14} /></button>
             <a className="icon-button menu-toggle" href="#features" aria-label="Jump to features"><Menu size={17} /></a>
           </div>
         </header>
@@ -260,14 +284,14 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
         <main id="top">
           <section className="hero">
             <div className="hero-copy">
-              <div className="eyebrow"><span className="live-dot" /> Shared GitHub workspaces, with Pip in the room</div>
-              <h1>{inviteMode ? <>Your teammates are<br /><span className="accent">building here.</span></> : <>Ship together,<br /><span className="accent">across one repo.</span></>}</h1>
-              <p>{inviteMode ? "Accept your project invitation with GitHub and open your shared workspace." : "Bring your repository, teammates, and review flow into one live workspace. See who is changing what, compare parallel work, and review a combined preview before anything lands."}</p>
+              <div className="eyebrow"><span className="live-dot" /> Your AI, your repository, your team — together</div>
+              <h1>{inviteMode ? <>Your teammates are<br /><span className="accent">building here.</span></> : <>Build together,<br /><span className="accent">ship with confidence.</span></>}</h1>
+              <p>{inviteMode ? "Open your team invitation, meet your collaborators, and continue building in the shared workspace." : "Bring your own AI, open a GitHub repository, and build with your teammates in one shared room. Pip helps review changes before anything is sent back to GitHub."}</p>
               <div className="hero-actions">
-                <button className="button primary large" onClick={onStart}>{inviteMode ? "Join with GitHub" : "Connect GitHub"} <GithubIcon size={16} /></button>
-                <a className="button secondary large" href="#product">See how teams ship <ArrowDownIcon /></a>
+                <button className="button primary large" onClick={openAuth}>{inviteMode ? "Join your team" : "Start building"} <ArrowRight size={16} /></button>
+                <a className="button secondary large" href="#product">Explore the workspace <ArrowDownIcon /></a>
               </div>
-              <div className="hero-note"><CheckCircle2 size={12} /> GitHub sign-in · Shared live drafts · Reviewable merges</div>
+              <div className="hero-note"><CheckCircle2 size={12} /> Bring your own AI · Shared team chats · Review before GitHub</div>
               <WorkspacePreview />
             </div>
             <div className="hero-arc" />
@@ -275,26 +299,26 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
 
           <section className="section" id="product">
             <div className="section-head">
-              <span className="section-kicker">One repo. Parallel work.</span>
-              <h2>Every teammate sees how their work fits.</h2>
-              <p>DualState gives each project shared context: live presence, isolated Git states, file-level activity, and a clear path to combine changes safely.</p>
+              <span className="section-kicker">One room for people and AI</span>
+              <h2>Your team can see the work as it happens.</h2>
+              <p>Bring prompts, repository context, teammates, and review into one place. Keep your AI choices and API keys in your control.</p>
             </div>
             <div className="pain-points">
-              <InfoCard icon={<Users size={17} />} title="See who's in the repo" text="Live presence shows who is working, which state and file they have open, and when they were last active." />
-              <InfoCard icon={<Layers3 size={17} />} title="Work in parallel" text="Give each person or agent an independent Git-backed state while shared drafts stay in sync." />
-              <InfoCard icon={<Link2 size={17} />} title="Bring work together" text="Compare overlapping changes, inspect Pip's evidence, and review a candidate before it advances." />
+              <InfoCard icon={<Sparkles size={17} />} title="Choose your AI" text="Use OpenAI, Claude, OpenRouter, xAI, or Google with a key you bring yourself." />
+              <InfoCard icon={<Users size={17} />} title="Build with your people" text="Create a personal space or invite a team. Shared chats keep prompts and answers visible to the people doing the work." />
+              <InfoCard icon={<ShieldCheck size={17} />} title="Review before GitHub" text="Pip explains risks, helps prepare a focused fix, and keeps the final decision with your team." />
             </div>
           </section>
 
           <section className="section product-showcase">
             <div className="split-copy">
-              <span className="section-kicker">Meet the shared workspace</span>
-              <h2>See the whole change, while it is still taking shape.</h2>
-              <p>Open a repository, create focused states, and keep your teammates in view. DualState ties files, activity, analysis, Pip, and integration review to real Git revisions.</p>
+              <span className="section-kicker">Meet your AI building room</span>
+              <h2>Keep the conversation close to the code.</h2>
+              <p>Pick a model, select a repository file, and ask Pip for a review or a proposed update. Changes land in a workspace draft first, where your team can inspect them before publishing.</p>
               <div className="check-list">
-                <span><Check size={14} /> GitHub repository import and synchronization</span>
-                <span><Check size={14} /> Shared editing with live presence</span>
-                <span><Check size={14} /> Pip findings, previews, checks, and approvals</span>
+                <span><Check size={14} /> Claude, OpenAI, OpenRouter, xAI, and Google models</span>
+                <span><Check size={14} /> Team chats with repository and file context</span>
+                <span><Check size={14} /> Pip reviews, change drafts, and GitHub publishing</span>
               </div>
             </div>
             <WorkspaceShowcase />
@@ -302,40 +326,40 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
 
           <section className="section" id="features">
             <div className="section-head">
-              <span className="section-kicker">Built around real repository work</span>
-              <h2>Useful signals. Safer changes. Less guesswork.</h2>
-              <p>DualState keeps the collaboration loop visible from the first edit to the final approval.</p>
+              <span className="section-kicker">Built around the work you already do</span>
+              <h2>From the first prompt to a reviewed change.</h2>
+              <p>Keep code, people, AI help, and decisions connected from the first question to the final GitHub review.</p>
             </div>
             <div className="feature-grid">
-              <FeatureCard icon={<GithubIcon size={17} />} title="GitHub connected" text="Import a repository, fetch upstream changes, and publish an approved candidate as a pull request." />
-              <FeatureCard icon={<Users size={17} />} title="Live collaboration" text="Shared Yjs drafts and scoped presence keep collaborators on the same file and state." />
-              <FeatureCard icon={<ShieldCheck size={17} />} title="Review before merge" text="Inspect the combined diff and preview. Required checks and maintainer approval gate stable." />
-              <FeatureCard icon={<Sparkles size={17} />} title="Pip watches the work" text="Evidence-based findings point out overlap, conflicts, failed checks, stale candidates, and follow-up tasks." />
+              <FeatureCard icon={<Sparkles size={17} />} title="Bring your own model" text="Choose a model and keep your provider key in your browser session. Your teammates do not see your key." />
+              <FeatureCard icon={<Users size={17} />} title="Personal or team spaces" text="Start solo, invite one partner, or make an organization with shared conversations and member roles." />
+              <FeatureCard icon={<ShieldCheck size={17} />} title="A review queue before GitHub" text="Inspect workspace changes, compare work, run checks, and ask a maintainer before publishing." />
+              <FeatureCard icon={<WandSparkles size={17} />} title="Pip helps with the hard parts" text="Get plain-language reviews, see a focused change draft, and choose whether it belongs in your workspace." />
             </div>
           </section>
 
           <section className="section" id="how-it-works">
             <div className="section-head">
-              <span className="section-kicker">Three clear steps</span>
-              <h2>From repository to reviewed change.</h2>
+              <span className="section-kicker">Easy to get started</span>
+              <h2>Pick a project. Ask for help. Review together.</h2>
             </div>
             <div className="how-grid">
-              <div className="how-card"><h3>Connect a repository</h3><p>Sign in with GitHub, select a repository, and invite your project collaborators.</p></div>
-              <div className="how-card"><h3>Build side by side</h3><p>Work in separate states or a shared draft. Presence and activity show where everyone is focused.</p></div>
-              <div className="how-card"><h3>Review the combined work</h3><p>Use Pip, integration previews, and required checks to understand the candidate before approval.</p></div>
+              <div className="how-card"><h3>1. Connect your tools</h3><p>Sign in, add a model key, and import the repository you want to work on.</p></div>
+              <div className="how-card"><h3>2. Build in one room</h3><p>Chat with your AI, share a team conversation, and keep prompts close to the file you are changing.</p></div>
+              <div className="how-card"><h3>3. Review before publishing</h3><p>Ask Pip to inspect the draft, compare parallel changes, and publish only after your team is ready.</p></div>
             </div>
           </section>
 
           <section className="section" id="pricing">
             <div className="section-head">
-              <span className="section-kicker">Plans are being prepared</span>
-              <h2>Bring your whole team when you’re ready.</h2>
-              <p>We are shaping plans around active projects, seats, and AI usage. Checkout is not enabled yet, so nothing here will charge you.</p>
+              <span className="section-kicker">Plans for every kind of team</span>
+              <h2>Start small. Bring your people when you’re ready.</h2>
+              <p>Use your own AI provider account. Paid plans and checkout are not enabled in this preview, so nothing here will charge you.</p>
             </div>
             <div className="pricing-grid">
-              <PriceCard name="Solo" price="Preview" detail="Explore a repository workflow" points={["GitHub sign-in", "Project workspace", "Pip and revision history"]} onChoose={onStart} />
-              <PriceCard name="Team" price="Coming soon" detail="For people building together" points={["Shared drafts and presence", "Project members and invites", "Integration review and checks"]} featured onChoose={onStart} />
-              <PriceCard name="Organization" price="Coming soon" detail="For teams with many projects" points={["Organization workspaces", "Centralized access", "Usage and billing controls"]} onChoose={onStart} />
+              <PriceCard name="Solo" price="Preview" detail="A comfortable space to build on your own" points={["Private AI chats", "Bring your own model key", "Repository workspace and Pip"]} onChoose={openAuth} />
+              <PriceCard name="Duo" price="Coming soon" detail="For two people building side by side" points={["Shared chats and prompts", "Team invitations", "Review changes together"]} featured onChoose={openAuth} />
+              <PriceCard name="Teams" price="Coming soon" detail="For a group with shared projects" points={["Team roles and member profiles", "Shared repository workflows", "Review and publishing controls"]} onChoose={openAuth} />
             </div>
             <p className="price-footnote"><Shield size={12} /> No card is charged in this preview. Team plans are not connected to checkout yet.</p>
           </section>
@@ -363,7 +387,7 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
           <section className="section">
             <div className="cta-band">
               <div><h2>Make room for good work.</h2><p>Set up your team and make the next introduction easy.</p></div>
-              <button className="button primary" onClick={onStart}>Get started <ArrowRight size={15} /></button>
+              <button className="button primary" onClick={openAuth}>Get started <ArrowRight size={15} /></button>
             </div>
           </section>
         </main>
@@ -374,8 +398,50 @@ function Landing({ onStart, inviteMode }: { onStart: () => void; inviteMode: boo
           <div className="footer-links"><a href="#features">Features</a><a href="#pricing">Pricing</a><a href="#faq">Help</a></div>
         </footer>
       </div>
+      {authOpen && <AuthDialog inviteMode={inviteMode} onClose={() => setAuthOpen(false)} onGitHub={onGitHub} onGoogle={onGoogle} onEmail={onEmail} />}
     </div>
   );
+}
+
+function AuthDialog({ inviteMode, onClose, onGitHub, onGoogle, onEmail }: {
+  inviteMode: boolean; onClose: () => void; onGitHub: () => void; onGoogle: () => void; onEmail: (email: string) => Promise<void>;
+}) {
+  const [email, setEmail] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault(); setBusy(true); setMessage(""); setError("");
+    try { await onEmail(email.trim()); setMessage("Check your inbox for a sign-in link. Keep this tab open while it arrives."); }
+    catch (issue) { setError(messageOf(issue)); }
+    finally { setBusy(false); }
+  };
+  return <div className="auth-overlay" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+    <section className="auth-dialog" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+      <button className="auth-close" onClick={onClose} aria-label="Close sign in"><X size={17} /></button>
+      <Logo compact />
+      <span className="section-kicker">Your shared AI workspace</span>
+      <h2 id="auth-title">{inviteMode ? "Join your team" : "Pick up where good ideas start."}</h2>
+      <p>Sign in to open your chats, repositories, and team spaces.</p>
+      <div className="auth-providers">
+        <button className="auth-provider" onClick={onGitHub}><GithubIcon size={17} /> Continue with GitHub</button>
+        <button className="auth-provider" onClick={onGoogle}><GoogleIcon /> Continue with Google</button>
+      </div>
+      <div className="auth-divider"><span>or use email</span></div>
+      <form className="auth-email-form" onSubmit={(event) => void submit(event)}>
+        <label htmlFor="auth-email">Email address</label>
+        <input id="auth-email" type="email" autoComplete="email" required value={email} onChange={(event) => setEmail(event.target.value)} placeholder="you@example.com" />
+        <button className="button primary full" disabled={busy}>{busy ? <LoaderCircle size={15} className="spin" /> : <Mail size={15} />}{busy ? "Sending link…" : "Email me a sign-in link"}</button>
+      </form>
+      {message && <div className="auth-feedback success" role="status">{message}</div>}
+      {error && <div className="auth-feedback error" role="alert">{error}</div>}
+      <small className="auth-fineprint">By continuing, you agree to keep your organization’s repository access private.</small>
+    </section>
+  </div>;
+}
+
+function GoogleIcon() {
+  return <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M21.35 12.22c0-.72-.06-1.42-.18-2.09H12v3.96h5.24a4.49 4.49 0 0 1-1.95 2.95v2.42h3.15c1.84-1.7 2.91-4.2 2.91-7.24Z"/><path fill="#34A853" d="M12 21.75c2.64 0 4.86-.88 6.48-2.39l-3.15-2.42c-.88.59-2 .95-3.33.95-2.55 0-4.71-1.72-5.48-4.04H3.27v2.5A9.78 9.78 0 0 0 12 21.75Z"/><path fill="#FBBC05" d="M6.52 13.85a5.88 5.88 0 0 1 0-3.7v-2.5H3.27a9.75 9.75 0 0 0 0 8.7l3.25-2.5Z"/><path fill="#EA4335" d="M12 6.12c1.44 0 2.73.5 3.75 1.48l2.81-2.8C16.85 3.23 14.63 2.25 12 2.25a9.78 9.78 0 0 0-8.73 5.4l3.25 2.5C7.29 7.84 9.45 6.12 12 6.12Z"/></svg>;
 }
 
 function ArrowDownIcon() {
@@ -459,13 +525,17 @@ function Workspace(props: {
   const selectedTeam = teams.find((team) => team.id === selectedTeamId) ?? null;
   const currentRole = selectedTeam?.role ?? null;
   const navigation: { id: Page; label: string; icon: ReactNode }[] = [
+    { id: "studio", label: "AI builder", icon: <Sparkles size={15} /> },
+    { id: "repositories", label: "Repositories", icon: <FolderKanban size={15} /> },
     { id: "home", label: "Home", icon: <Home size={15} /> },
-    { id: "studio", label: "Repository workspace", icon: <FolderKanban size={15} /> },
     { id: "teams", label: "Teams & people", icon: <Users size={15} /> },
     { id: "activity", label: "Activity", icon: <Activity size={15} /> },
   ];
 
-  if (page === "studio") return <CollaborationApp onExit={() => setPage("home")} />;
+  if (page === "studio") return <AiStudio user={user} profile={profile} teams={teams} selectedTeamId={selectedTeamId}
+    onSelectTeam={setSelectedTeamId} onOpenRepositories={() => setPage("repositories")} onOpenTeams={() => setPage("teams")}
+    onOpenProfile={() => setPage("profile")} onOpenHome={() => setPage("home")} notify={notify} />;
+  if (page === "repositories") return <CollaborationApp onExit={() => setPage("studio")} />;
 
   return (
     <div className="workspace-shell">
@@ -503,7 +573,7 @@ function Workspace(props: {
           <div className="sidebar-divider" />
           <div className="sidebar-user">
             <UserAvatar user={user} profile={profile} />
-            <span className="sidebar-user-copy"><b>{nameFor(user, profile)}</b><small>{profile?.headline || (profile?.github_username ? "@" + profile.github_username : "GitHub account")}</small></span>
+            <span className="sidebar-user-copy"><b>{nameFor(user, profile)}</b><small>{profile?.headline || (profile?.github_username ? "@" + profile.github_username : "Connected account")}</small></span>
             <button className="icon-button" onClick={() => void signOut()} title="Sign out" aria-label="Sign out"><LogOut size={14} /></button>
           </div>
         </div>
@@ -555,12 +625,13 @@ function UserIcon() {
 }
 function pageLabel(page: Page) {
   return ({
+    studio: "AI builder",
+    repositories: "Repositories",
     home: "Home",
     teams: "Teams & people",
     activity: "Activity",
     profile: "My profile",
     settings: "Settings",
-    studio: "Repository workspace",
   } satisfies Record<Page, string>)[page];
 }
 
@@ -575,7 +646,8 @@ function HomePage({ user, profile, teams, onPage, onCreate }: {
         <div><h1>Good to see you, {nameFor(user, profile).split(" ")[0]}.</h1><p>Your people, teams, and next steps are all in one place.</p></div>
         <div className="welcome-actions">
           <button className="button secondary small" onClick={() => onPage("profile")}>Update profile</button>
-          <button className="button secondary small" onClick={() => onPage("studio")}>Open project workspace <ArrowRight size={13} /></button>
+          <button className="button secondary small" onClick={() => onPage("repositories")}>Open repositories <ArrowRight size={13} /></button>
+          <button className="button secondary small" onClick={() => onPage("studio")}>Open AI builder <Sparkles size={13} /></button>
           <button className="button primary small" onClick={onCreate}><Plus size={14} /> New team</button>
         </div>
       </div>
@@ -608,7 +680,7 @@ function HomePage({ user, profile, teams, onPage, onCreate }: {
         <section className="panel">
           <div className="panel-heading"><div><h2>A good place to start</h2><p>Three small steps to make your workspace yours.</p></div><Sparkles size={16} color="#4bda62" /></div>
           <div className="panel-content">
-            <QuickStep icon={<GithubIcon size={14} />} title="You’re signed in with GitHub" text="Your name and avatar are ready to use." complete />
+            <QuickStep icon={<BadgeCheck size={14} />} title="Your account is connected" text="Your name and avatar are ready to use." complete />
             <QuickStep icon={<UserIcon />} title={profileReady ? "Your profile is ready" : "Add your role and intro"} text={profileReady ? "People on your team can find you." : "A few details help your teammates know who to ask."} complete={profileReady} onClick={() => onPage("profile")} />
             <QuickStep icon={<Users size={14} />} title={teams.length ? "Invite someone new" : "Create a team"} text={teams.length ? "Bring your teammates into the workspace." : "Start with a team name. You can invite people next."} onClick={() => teams.length ? onPage("teams") : onCreate()} />
           </div>
@@ -710,7 +782,7 @@ function TeamsPage({ user, teams, team, role, onSelect, onCreate, refresh, notif
               {visibleMembers.map((member) => <div className="member-row" key={member.user_id}>
                 <span className="member-main">
                   <MemberAvatar profile={member.profile} />
-                  <span><strong>{member.profile?.full_name || member.profile?.github_username || "DualState member"}{member.user_id === user.id ? " (you)" : ""}</strong><small>{member.profile?.headline || (member.profile?.github_username ? "@" + member.profile.github_username : "Team member")}</small></span>
+                  <span><strong>{member.profile?.full_name || member.profile?.github_username || "DualState member"}{member.user_id === user.id ? " (you)" : ""}</strong><small>{member.profile?.headline || (member.profile?.username ? "@" + member.profile.username + "#" + member.user_id.slice(0, 8) : member.profile?.github_username ? "@" + member.profile.github_username : "Team member")}</small></span>
                 </span>
                 <span className="member-cell">{member.role === "owner" ? <span className="role-chip owner"><BadgeCheck size={10} /> Owner</span> : member.role}</span>
                 <span className="member-cell">{dateShort(member.joined_at)}</span>
@@ -840,7 +912,7 @@ function InviteModal({ team, user, onClose, onCreated, notify }: {
 
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="modal" role="dialog" aria-modal="true" aria-labelledby="invite-title">
-      <div className="modal-heading"><div><h2 id="invite-title">Invite people to {team.name}</h2><p>They’ll sign in with GitHub and join this team. Links expire in seven days.</p></div><button className="modal-close" onClick={onClose} aria-label="Close"><X size={15} /></button></div>
+      <div className="modal-heading"><div><h2 id="invite-title">Invite people to {team.name}</h2><p>They’ll sign in with GitHub, Google, or an email link and join this team. Links expire in seven days.</p></div><button className="modal-close" onClick={onClose} aria-label="Close"><X size={15} /></button></div>
       {!inviteUrl ? <form onSubmit={(event) => void createInvite(event)}>
         <div className="field"><label htmlFor="invite-email">Email address <span style={{ color: "#78837c", fontWeight: 400 }}>Optional</span></label><input id="invite-email" className="text-input" type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="teammate@example.com" /><small>Use an email to make the link work for that person only. DualState creates a link; it does not send an email.</small></div>
         <div className="field"><label htmlFor="invite-role">Team role</label><select id="invite-role" className="select-input" value={role} onChange={(event) => setRole(event.target.value as "member" | "admin")}><option value="member">Member — view and participate</option><option value="admin">Admin — manage members and invites</option></select></div>
@@ -904,7 +976,7 @@ function ProfilePage({ user, profile, setProfile, notify }: {
         {!profile && <div className="notice warning" style={{ marginBottom: 15 }}>Your profile record is still being prepared. Refresh this page in a moment.</div>}
         <div className="form-row">
           <div className="field"><label htmlFor="profile-name">Display name</label><input id="profile-name" className="text-input" value={fullName} onChange={(event) => setFullName(event.target.value)} maxLength={80} required /></div>
-          <div className="field"><label htmlFor="profile-username">Username</label><input id="profile-username" className="text-input" value={username} onChange={(event) => setUsername(event.target.value)} placeholder="alexm" pattern="[A-Za-z0-9_]{2,32}" maxLength={32} /><small>Letters, numbers, and underscores. This is optional.</small></div>
+          <div className="field"><label htmlFor="profile-username">Username</label><input id="profile-username" className="text-input" value={username} onChange={(event) => setUsername(event.target.value)} placeholder="alexm" pattern="[A-Za-z0-9_]{2,32}" maxLength={32} /><small>Letters, numbers, and underscores. Your shareable handle adds a unique ID, such as @{username || "alexm"}#1234abcd.</small></div>
         </div>
         <div className="field"><label htmlFor="profile-headline">What do you do?</label><input id="profile-headline" className="text-input" value={headline} onChange={(event) => setHeadline(event.target.value)} placeholder="Product designer at Northstar" maxLength={80} /><small>A short role or specialty helps teammates know what to ask you about.</small></div>
         <div className="field"><label htmlFor="profile-bio">A little about you</label><textarea id="profile-bio" className="text-area" value={bio} onChange={(event) => setBio(event.target.value)} placeholder="What are you working on? What do you enjoy?" maxLength={500} /><small>{bio.length}/500 characters</small></div>
@@ -914,10 +986,10 @@ function ProfilePage({ user, profile, setProfile, notify }: {
       <aside className="panel profile-preview">
         <div className="profile-avatar">{picture ? <img src={picture} alt="" /> : initials(fullName || "D")}</div>
         <h2>{fullName || "Your name"}</h2>
-        <span className="profile-handle">{username ? "@" + username : profile?.github_username ? "@" + profile.github_username : "Add a username if you like"}</span>
+        <span className="profile-handle">{username ? "@" + username + "#" + user.id.slice(0, 8) : profile?.github_username ? "@" + profile.github_username + "#" + user.id.slice(0, 8) : "Add a username if you like"}</span>
         {headline && <div className="profile-handle" style={{ marginTop: 10 }}>{headline}</div>}
         <div className="profile-bio">{bio || "Your introduction will show here. Keep it short and let your teammates know what you’re focused on."}</div>
-        <div className="settings-line"><span><strong>Signed in with GitHub</strong><small>{user.email || "Email is private on GitHub"}</small></span><GithubIcon size={16} color="#4bda62" /></div>
+        <div className="settings-line"><span><strong>Signed in with {authProviderName(user)}</strong><small>{user.email || "Your email is private"}</small></span>{authProviderName(user) === "GitHub" ? <GithubIcon size={16} color="#4bda62" /> : <BadgeCheck size={16} color="#4bda62" />}</div>
       </aside>
     </div>
   </>;
@@ -949,8 +1021,8 @@ function SettingsPage({ user, profile, teams, signOut, onPage }: {
     <div className="profile-grid">
       <div>
         <section className="panel settings-card">
-          <h2>Account access</h2><p>DualState uses GitHub sign-in. Your profile uses details you can edit at any time.</p>
-          <div className="settings-line"><span><strong>Signed in with GitHub</strong><small>{user.user_metadata?.user_name ? "@" + user.user_metadata.user_name : user.email || "Connected account"}</small></span><span className="status-pill"><i /> Connected</span></div>
+          <h2>Account access</h2><p>Your account uses {authProviderName(user)}. Your profile uses details you can edit at any time.</p>
+          <div className="settings-line"><span><strong>Signed in with {authProviderName(user)}</strong><small>{user.user_metadata?.user_name ? "@" + user.user_metadata.user_name : user.email || "Connected account"}</small></span><span className="status-pill"><i /> Connected</span></div>
           <div className="settings-line"><span><strong>GitHub profile</strong><small>Your avatar and public name help teammates recognize you.</small></span><a className="icon-button" href={"https://github.com/" + (profile?.github_username || user.user_metadata?.user_name || "")} target="_blank" rel="noreferrer" aria-label="Open GitHub profile"><ExternalLink size={13} /></a></div>
           <div style={{ marginTop: 14 }}><button className="button secondary small" onClick={() => onPage("profile")}>Edit my profile <ArrowRight size={12} /></button></div>
         </section>
