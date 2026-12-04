@@ -140,7 +140,7 @@ declare
   current_email text;
 begin
   if current_user_id is null then
-    raise exception 'Sign in with GitHub before accepting an invitation';
+    raise exception 'Sign in with your DualState account before accepting an invitation';
   end if;
 
   select * into invite
